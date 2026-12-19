@@ -1,0 +1,463 @@
+{
+  "_comment": "The tags and attributes a designed page keeps beyond WordPress's post allowlist (form controls, inline SVG, aria-*), read by WebMaven_WordPress_Commands::designed_allowed_html. Names are lowercase, as wp_kses compares them. No tag here runs a script or loads a page of its own, and event attributes are removed whatever this file says. A form keeps no action, method or target, so it never sends anything to another site; dialogs and SVG filters are not kept.",
+  "svg": [
+    "aria-hidden",
+    "aria-label",
+    "data-*",
+    "fill-opacity",
+    "fill-rule",
+    "focusable",
+    "id",
+    "overflow",
+    "preserveaspectratio",
+    "role",
+    "stroke",
+    "stroke-opacity",
+    "stroke-width",
+    "style",
+    "viewbox",
+    "x",
+    "y"
+  ],
+  "g": [
+    "class",
+    "clip-path",
+    "data-*",
+    "fill",
+    "fill-opacity",
+    "id",
+    "mask",
+    "opacity",
+    "stroke",
+    "stroke-opacity",
+    "stroke-width",
+    "transform"
+  ],
+  "text": [
+    "class",
+    "clip-path",
+    "data-*",
+    "dx",
+    "dy",
+    "fill",
+    "fill-opacity",
+    "font-family",
+    "font-size",
+    "font-weight",
+    "id",
+    "letter-spacing",
+    "mask",
+    "opacity",
+    "stroke-opacity",
+    "style",
+    "text-anchor",
+    "transform",
+    "x",
+    "y"
+  ],
+  "tspan": [
+    "x",
+    "y",
+    "dx",
+    "dy",
+    "class",
+    "fill"
+  ],
+  "polygon": [
+    "class",
+    "clip-path",
+    "data-*",
+    "fill",
+    "fill-opacity",
+    "id",
+    "mask",
+    "opacity",
+    "points",
+    "stroke",
+    "stroke-opacity",
+    "stroke-width",
+    "transform"
+  ],
+  "polyline": [
+    "class",
+    "clip-path",
+    "data-*",
+    "fill",
+    "fill-opacity",
+    "id",
+    "mask",
+    "opacity",
+    "points",
+    "stroke",
+    "stroke-linecap",
+    "stroke-linejoin",
+    "stroke-opacity",
+    "stroke-width"
+  ],
+  "line": [
+    "class",
+    "clip-path",
+    "data-*",
+    "fill-opacity",
+    "id",
+    "mask",
+    "opacity",
+    "stroke-dasharray",
+    "stroke-linecap",
+    "stroke-opacity",
+    "stroke-width",
+    "transform"
+  ],
+  "path": [
+    "class",
+    "clip-path",
+    "clip-rule",
+    "data-*",
+    "fill-opacity",
+    "fill-rule",
+    "id",
+    "mask",
+    "opacity",
+    "stroke-dasharray",
+    "stroke-dashoffset",
+    "stroke-opacity",
+    "transform"
+  ],
+  "circle": [
+    "class",
+    "clip-path",
+    "data-*",
+    "fill-opacity",
+    "id",
+    "mask",
+    "opacity",
+    "stroke-dasharray",
+    "stroke-opacity",
+    "stroke-width",
+    "transform"
+  ],
+  "rect": [
+    "class",
+    "clip-path",
+    "data-*",
+    "fill-opacity",
+    "id",
+    "mask",
+    "opacity",
+    "stroke",
+    "stroke-opacity",
+    "stroke-width",
+    "transform"
+  ],
+  "ellipse": [
+    "class",
+    "cx",
+    "cy",
+    "data-*",
+    "fill",
+    "fill-opacity",
+    "opacity",
+    "rx",
+    "ry",
+    "stroke",
+    "stroke-opacity"
+  ],
+  "defs": [],
+  "lineargradient": [
+    "id",
+    "x1",
+    "y1",
+    "x2",
+    "y2",
+    "gradientunits",
+    "gradienttransform"
+  ],
+  "radialgradient": [
+    "id",
+    "cx",
+    "cy",
+    "r",
+    "fx",
+    "fy",
+    "gradientunits"
+  ],
+  "stop": [
+    "offset",
+    "stop-color",
+    "stop-opacity"
+  ],
+  "clippath": [
+    "id"
+  ],
+  "mask": [
+    "id"
+  ],
+  "use": [
+    "href",
+    "xlink:href",
+    "x",
+    "y"
+  ],
+  "button": [
+    "class",
+    "id",
+    "type",
+    "style",
+    "aria-label",
+    "aria-expanded",
+    "aria-controls",
+    "aria-pressed",
+    "data-*",
+    "disabled",
+    "aria-selected",
+    "aria-haspopup"
+  ],
+  "div": [
+    "role",
+    "aria-hidden",
+    "aria-label",
+    "aria-live",
+    "tabindex",
+    "aria-modal",
+    "aria-selected"
+  ],
+  "span": [
+    "role",
+    "aria-hidden",
+    "aria-label"
+  ],
+  "a": [
+    "aria-current",
+    "aria-label",
+    "download",
+    "hreflang",
+    "referrerpolicy",
+    "rel",
+    "role",
+    "target",
+    "title",
+    "type",
+    "aria-selected",
+    "aria-pressed"
+  ],
+  "section": [
+    "role",
+    "aria-label",
+    "aria-labelledby",
+    "tabindex",
+    "aria-modal"
+  ],
+  "nav": [
+    "role",
+    "data-*"
+  ],
+  "ul": [
+    "role",
+    "aria-label"
+  ],
+  "li": [
+    "role",
+    "aria-hidden",
+    "data-*",
+    "aria-selected"
+  ],
+  "img": [
+    "loading",
+    "decoding",
+    "sizes",
+    "srcset",
+    "aria-hidden",
+    "role",
+    "data-*",
+    "fetchpriority"
+  ],
+  "header": [
+    "role",
+    "aria-label",
+    "data-*"
+  ],
+  "footer": [
+    "role",
+    "aria-label",
+    "data-*"
+  ],
+  "article": [
+    "role",
+    "aria-label",
+    "data-*"
+  ],
+  "aside": [
+    "role",
+    "aria-label",
+    "data-*"
+  ],
+  "figure": [
+    "role",
+    "aria-label",
+    "data-*"
+  ],
+  "main": [
+    "role",
+    "aria-label",
+    "data-*"
+  ],
+  "time": [
+    "datetime",
+    "class"
+  ],
+  "picture": [
+    "class"
+  ],
+  "source": [
+    "srcset",
+    "media",
+    "sizes"
+  ],
+  "symbol": [
+    "id",
+    "viewbox"
+  ],
+  "marker": [
+    "id",
+    "markerheight",
+    "markerwidth",
+    "orient",
+    "refx",
+    "refy",
+    "viewbox"
+  ],
+  "pattern": [
+    "class",
+    "height",
+    "href",
+    "id",
+    "patterncontentunits",
+    "patterntransform",
+    "patternunits",
+    "viewbox",
+    "width",
+    "x",
+    "xlink:href",
+    "y"
+  ],
+  "image": [
+    "class",
+    "clip-path",
+    "height",
+    "href",
+    "opacity",
+    "preserveaspectratio",
+    "width",
+    "x",
+    "xlink:href",
+    "y"
+  ],
+  "textpath": [
+    "class",
+    "href",
+    "startoffset",
+    "xlink:href"
+  ],
+  "animate": [
+    "attributename",
+    "begin",
+    "calcmode",
+    "dur",
+    "fill",
+    "from",
+    "keytimes",
+    "repeatcount",
+    "to",
+    "values"
+  ],
+  "animatetransform": [
+    "additive",
+    "attributename",
+    "begin",
+    "dur",
+    "fill",
+    "from",
+    "repeatcount",
+    "to",
+    "type",
+    "values"
+  ],
+  "input": [
+    "type",
+    "id",
+    "class",
+    "style",
+    "name",
+    "value",
+    "min",
+    "max",
+    "step",
+    "placeholder",
+    "checked",
+    "disabled",
+    "readonly",
+    "required",
+    "list",
+    "inputmode",
+    "autocomplete",
+    "aria-label",
+    "aria-labelledby",
+    "data-*",
+    "aria-hidden",
+    "tabindex"
+  ],
+  "label": [
+    "for",
+    "class",
+    "id",
+    "style"
+  ],
+  "select": [
+    "id",
+    "class",
+    "style",
+    "name",
+    "required",
+    "disabled",
+    "multiple",
+    "aria-label",
+    "aria-labelledby",
+    "data-*"
+  ],
+  "option": [
+    "value",
+    "selected",
+    "disabled",
+    "label"
+  ],
+  "optgroup": [
+    "label",
+    "disabled"
+  ],
+  "textarea": [
+    "id",
+    "class",
+    "style",
+    "name",
+    "rows",
+    "cols",
+    "placeholder",
+    "required",
+    "disabled",
+    "readonly",
+    "aria-label",
+    "data-*"
+  ],
+  "form": [
+    "aria-label",
+    "aria-labelledby",
+    "autocomplete",
+    "class",
+    "data-*",
+    "id",
+    "name",
+    "novalidate",
+    "role",
+    "style"
+  ]
+}

@@ -1,0 +1,1 @@
+.wm-team{--screens-sticky-top:16px}.wm-team [data-testid="plan-board"][data-wide="true"] > [data-testid="plan-side"]{max-height:calc(var(--wm-app-height, 100vh) - 52px - var(--screens-sticky-top) - 24px)!important}

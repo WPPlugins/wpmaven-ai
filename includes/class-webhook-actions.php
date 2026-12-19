@@ -1,0 +1,3429 @@
+<?php
+/**
+ * WebMaven Webhook Actions
+ * The webhook actions' implementations, called by the webhook handler's
+ * dispatch (WebMaven_Webhook_Handler) and by execute_command.
+ */
+
+if (!defined('ABSPATH')) exit;
+
+require_once __DIR__ . '/class-webmaven-log.php';
+require_once __DIR__ . '/class-webmaven-content-gate.php';
+require_once __DIR__ . '/class-webmaven-option-allowlist.php';
+
+require_once __DIR__ . '/class-webmaven-svg.php';
+require_once __DIR__ . '/class-webmaven-language-tag.php';
+
+// The WPForms definition behind a designed form follows the page (1.4.0).
+require_once __DIR__ . '/class-webmaven-designed-forms.php';
+require_once __DIR__ . '/class-webmaven-booking-request.php';
+
+class WebMaven_Webhook_Actions {
+
+    /** @var WebMavenWordPress Reference to main plugin for calling WP command methods */
+    private $plugin;
+
+    public function __construct($plugin = null) {
+        $this->plugin = $plugin;
+    }
+
+    /** The plugin's commands (WebMaven_WordPress_Commands), which a few actions run. */
+    private function commands() {
+        if ($this->plugin && isset($this->plugin->wp_commands) && $this->plugin->wp_commands) {
+            return $this->plugin->wp_commands;
+        }
+        throw new \BadMethodCallException('The plugin\'s commands are not loaded.');
+    }
+
+    /** create_post, as the commands write it (create_page builds on it). */
+    public function create_post($args) {
+        return $this->commands()->create_post($args);
+    }
+
+    /** One command of execute_command's list. */
+    public function execute_command($command, $args) {
+        return $this->commands()->execute_command($command, $args);
+    }
+
+    /** The pages WooCommerce is assigned to. */
+    public function woocommerce_page_ids() {
+        return $this->commands()->woocommerce_page_ids();
+    }
+
+    /** A plugin's main file by its folder name, or null. */
+    public function find_plugin_file($slug) {
+        return $this->commands()->find_plugin_file($slug);
+    }
+
+    // ===== CONTENT RETRIEVAL =====
+
+    /**
+     * Get full post/page data with meta, taxonomy, and featured image: the
+     * saved content (the editor keeps no working copy on the site).
+     */
+    public function webhook_get_post_full($params) {
+        if (empty($params['post_id'])) {
+            throw new \Exception('post_id is required');
+        }
+
+        $post_id = intval($params['post_id']);
+        // A post, a page or a product the account may read, as the other
+        // generic post commands (WebMaven_WordPress_Commands::allowed_post).
+        $post = WebMaven_WordPress_Commands::allowed_post($post_id, 'read_post', 'read');
+
+        $content = $post->post_content;
+        $content_source = 'saved';
+
+        // Categories and tags
+        $categories = wp_get_post_categories($post_id, ['fields' => 'names']);
+        $tags = wp_get_post_tags($post_id, ['fields' => 'names']);
+
+        // Featured image
+        $featured = null;
+        $thumb_id = get_post_thumbnail_id($post_id);
+        if ($thumb_id) {
+            $featured = [
+                'id' => $thumb_id,
+                'url' => wp_get_attachment_url($thumb_id),
+                'alt' => get_post_meta($thumb_id, '_wp_attachment_image_alt', true),
+            ];
+        }
+
+        // Post meta (selected useful fields)
+        $meta = [];
+        $yoast_title = get_post_meta($post_id, '_yoast_wpseo_title', true);
+        $yoast_desc = get_post_meta($post_id, '_yoast_wpseo_metadesc', true);
+        $yoast_focus = get_post_meta($post_id, '_yoast_wpseo_focuskw', true);
+        if ($yoast_title) $meta['yoast_title'] = $yoast_title;
+        if ($yoast_desc) $meta['yoast_description'] = $yoast_desc;
+        if ($yoast_focus) $meta['yoast_focus_keyword'] = $yoast_focus;
+
+        // Template
+        $template = get_page_template_slug($post_id) ?: 'default';
+
+        // Rendered content (the saved content)
+        $rendered = apply_filters('the_content', $content); // phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound -- WordPress's own filter, to read the post as the site shows it
+
+        // Related posts (same category, exclude self)
+        $related = [];
+        if (!empty($categories) && !is_wp_error($categories)) {
+            $cat_ids = wp_get_post_categories($post_id);
+            if (!empty($cat_ids)) {
+                $related_posts = get_posts([
+                    'category__in' => $cat_ids,
+                    'post__not_in' => [$post_id], // phpcs:ignore WordPressVIPMinimum.Performance.WPQueryParams.PostNotIn_post__not_in -- one id left out, the post itself, from its five related posts
+                    'numberposts' => 5,
+                    'post_status' => 'publish',
+                ]);
+                foreach ($related_posts as $rp) {
+                    $related[] = [
+                        'id' => $rp->ID,
+                        'title' => $rp->post_title,
+                        'excerpt' => wp_trim_words($rp->post_content, 30, '...'),
+                        'url' => get_permalink($rp->ID),
+                    ];
+                }
+            }
+        }
+
+        return [
+            'id' => $post_id,
+            'title' => $post->post_title,
+            'content' => $content,
+            'content_source' => $content_source,
+            'rendered' => $rendered,
+            'excerpt' => $post->post_excerpt ?: wp_trim_words($content, 55, '...'),
+            'status' => $post->post_status,
+            'type' => $post->post_type,
+            'slug' => $post->post_name,
+            // Whether a password protects the post; the password itself is a
+            // secret and never leaves the site (2026-09-22).
+            'password_protected' => is_string($post->post_password) && $post->post_password !== '',
+            'date' => $post->post_date,
+            'modified' => $post->post_modified,
+            'author' => get_the_author_meta('display_name', $post->post_author),
+            'template' => $template,
+            'categories' => is_wp_error($categories) ? [] : $categories,
+            'tags' => is_wp_error($tags) ? [] : $tags,
+            'featured_image' => $featured,
+            'meta' => $meta,
+            'related_posts' => $related,
+            'word_count' => str_word_count(wp_strip_all_tags($content)),
+        ];
+    }
+
+    /**
+     * Get lightweight summary of all content for site-wide awareness.
+     */
+    public function webhook_get_content_summary($params) {
+        // A post type is a key and a status one of WordPress's own, one or a
+        // list of each (get_posts takes both).
+        $post_type = $params['post_type'] ?? 'any';
+        $post_type = is_array($post_type) ? array_map('sanitize_key', $post_type) : sanitize_key((string) $post_type);
+        $status = WebMaven_WordPress_Commands::remote_post_status($params['status'] ?? 'any', WebMaven_WordPress_Commands::READ_STATUSES);
+        $limit = min((int) ($params['limit'] ?? 100), 500);
+
+        $query_args = [
+            'numberposts' => $limit,
+            'post_status' => $status,
+            'orderby' => 'date',
+            'order' => 'DESC',
+        ];
+
+        // Posts and pages by default; otherwise the types asked for that the
+        // generic post commands read (posts, pages and products).
+        $query_args['post_type'] = $post_type === 'any' ? ['post', 'page'] : WebMaven_WordPress_Commands::readable_post_types($post_type);
+
+        $posts = get_posts($query_args);
+        $results = [];
+
+        foreach ($posts as $p) {
+            if (function_exists('current_user_can') && !current_user_can('read_post', $p->ID)) {
+                continue;
+            }
+            $content = wp_strip_all_tags($p->post_content);
+            $has_images = preg_match('/<img\s/i', $p->post_content) === 1
+                       || preg_match('/wp:image/i', $p->post_content) === 1;
+
+            $cats = wp_get_post_categories($p->ID, ['fields' => 'names']);
+
+            $results[] = [
+                'id' => $p->ID,
+                'title' => $p->post_title,
+                'type' => $p->post_type,
+                'status' => $p->post_status,
+                'slug' => $p->post_name,
+                'date' => $p->post_date,
+                'word_count' => str_word_count($content),
+                'has_images' => $has_images,
+                'has_featured_image' => has_post_thumbnail($p->ID),
+                'categories' => is_wp_error($cats) ? [] : $cats,
+                'excerpt' => wp_trim_words($content, 20, '...'),
+            ];
+        }
+
+        return [
+            'items' => $results,
+            'count' => count($results),
+            'truncated' => count($results) >= $limit,
+        ];
+    }
+
+    /**
+     * Get global styles (user customizations layer), as saved.
+     */
+    public function webhook_get_global_styles() {
+        if (!function_exists('wp_get_global_styles')) {
+            return ['content' => null, 'source' => 'not_available'];
+        }
+
+        // Find the global styles post
+        $query = new \WP_Query([
+            'post_type'      => 'wp_global_styles',
+            'posts_per_page' => 1,
+            'post_status'    => ['publish', 'draft'],
+            'tax_query'      => [[ // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_tax_query -- the theme's global styles, found through the wp_theme term as WordPress itself finds them; one post
+                'taxonomy' => 'wp_theme',
+                'field'    => 'name',
+                'terms'    => get_stylesheet(),
+            ]],
+            'no_found_rows' => true,
+        ]);
+
+        if (empty($query->posts)) {
+            return ['content' => null, 'post_id' => 0, 'source' => 'none'];
+        }
+
+        $post = $query->posts[0];
+        $post_id = $post->ID;
+
+        return [
+            'content'        => $post->post_content,
+            'content_source' => 'saved',
+            'post_id'        => $post_id,
+            'theme'          => get_stylesheet(),
+        ];
+    }
+
+    /**
+     * Execute command action (uses existing execute_command method)
+     */
+    public function webhook_execute_command($params) {
+        // Handle multiple parameter formats:
+        // 1. { command: "name", args: {...} } — standard format
+        // 2. { command: { command: "name", args: {...} } } — nested from wp_command_generator
+        // 3. Entire wp_command_generator result passed as params
+        $command = $params['command'] ?? '';
+        $args = $params['args'] ?? [];
+
+        // If command is an object (wp_command_generator result passed directly)
+        if (is_array($command)) {
+            $args = $command['args'] ?? [];
+            $command = $command['command'] ?? '';
+        }
+
+        // If command is still empty, check if this IS a wp_command_generator result
+        if (empty($command) && !empty($params['type']) && $params['type'] === 'wp_command') {
+            $command = $params['command'] ?? '';
+            $args = $params['args'] ?? [];
+        }
+
+        // A command is a name, cleaned as text. Its arguments are an object
+        // that each command reads and cleans.
+        $command = is_string($command) ? sanitize_text_field($command) : '';
+        $args = is_array($args) ? $args : [];
+
+        if (empty($command)) {
+            throw new Exception('command parameter is required');
+        }
+
+        return $this->execute_command($command, $args);
+    }
+    
+
+    /**
+     * Update theme option action
+     */
+    /**
+     * Refuse the security-critical / plugin-internal options a site-hijack or
+     * privilege-escalation targets, and the store currency. Shared by
+     * update_option and update_theme_option.
+     */
+    private function assert_option_writable($option_name) {
+        // The core options every option command refuses (one list, with the
+        // roles option under this site's table prefix), and on this
+        // single-option path rewrite_rules too.
+        if (WebMaven_Self_Protect::is_core_protected_option($option_name)
+            || (is_scalar($option_name) && strtolower(trim((string) $option_name)) === 'rewrite_rules')) {
+            throw new Exception('Cannot modify protected option: ' . $option_name); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- the error text of a JSON answer to the API, never printed in a page
+        }
+        // WPMaven's own options and the whole plugin-state set (active_plugins,
+        // active_sitewide_plugins, recently_activated, and any another plugin
+        // adds), plus the edge key and primary host. This is
+        // the one list every command path asks; these two action handlers each
+        // carried their own shorter copy of it before 2026-09-22, so writing
+        // active_sitewide_plugins could network-deactivate WPMaven.
+        if (WebMaven_Self_Protect::is_protected_option($option_name)) {
+            throw new Exception('Cannot modify protected option: ' . $option_name); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- the error text of a JSON answer to the API, never printed in a page
+        }
+        // The store currency relabels every price in the store: only the
+        // Store currency setting changes it (2026-09-30).
+        if (WebMaven_Self_Protect::is_store_currency_option($option_name)) {
+            throw new Exception(WebMaven_Self_Protect::STORE_CURRENCY_REFUSAL); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- the error text of a JSON answer to the API, never printed in a page
+        }
+        // Only the options on WPMaven's list; another plugin's answer REQUIRES_AGENT.
+        WebMaven_Option_Allowlist::check($option_name);
+    }
+
+    public function webhook_update_theme_option($params) {
+        if (empty($params['option_name'])) {
+            throw new Exception('option_name parameter is required');
+        }
+        if (!isset($params['option_value'])) {
+            throw new Exception('option_value parameter is required');
+        }
+
+        $option_name = is_scalar($params['option_name']) ? sanitize_text_field((string) $params['option_name']) : '';
+
+        // The same guard as update_option: siteurl, users_can_register,
+        // default_role, active_plugins and the other options a site-hijack or
+        // privilege-escalation targets are refused.
+        $this->assert_option_writable($option_name);
+        $option_value = WebMaven_WordPress_Commands::clean_option_value($option_name, $params['option_value']);
+        $result = update_option($option_name, $option_value);
+
+        return [
+            'option_name' => $option_name,
+            'updated' => $result,
+            'value' => $option_value
+        ];
+    }
+
+    /**
+     * Update option with security restrictions
+     * Blocks sensitive WordPress options from being modified via webhook
+     */
+    public function webhook_update_option($params) {
+        if (empty($params['option']) && empty($params['option_name'])) {
+            throw new Exception('option parameter is required');
+        }
+        if (!isset($params['value']) && !isset($params['option_value'])) {
+            throw new Exception('value parameter is required');
+        }
+
+        $option_name = $params['option'] ?? $params['option_name'];
+        $option_name = is_scalar($option_name) ? sanitize_text_field((string) $option_name) : '';
+
+        // Security: the security-critical options, WPMaven's own options and
+        // the plugin-state set (see assert_option_writable — one guard, one
+        // list, shared with update_theme_option).
+        $this->assert_option_writable($option_name);
+
+        // Each value is cleaned for its option, as every option command
+        // cleans it (WebMaven_WordPress_Commands::clean_option_value; the
+        // RAW_OPTION_KEYS keep their own preparation).
+        $option_value = WebMaven_WordPress_Commands::clean_option_value($option_name, $params['value'] ?? $params['option_value']);
+
+        $result = update_option($option_name, $option_value);
+
+        return [
+            'option' => $option_name,
+            'updated' => $result,
+            'value' => $option_value
+        ];
+    }
+
+    /**
+     * Test functionality action
+     */
+    public function webhook_test_functionality($params) {
+        if (empty($params['test_type'])) {
+            throw new Exception('test_type parameter is required');
+        }
+        
+        $test_type = sanitize_key($params['test_type']);
+        
+        switch ($test_type) {
+            case 'theme_loading':
+                $active_theme = wp_get_theme();
+                return [
+                    'test_type' => $test_type,
+                    'success' => true,
+                    'active_theme' => $active_theme->get('Name'),
+                    'theme_version' => $active_theme->get('Version')
+                ];
+                
+            case 'plugin_functionality':
+                $plugins = get_plugins();
+                return [
+                    'test_type' => $test_type,
+                    'success' => true,
+                    'plugins_count' => count($plugins),
+                    'active_plugins' => get_option('active_plugins', [])
+                ];
+                
+            case 'database_connection':
+                global $wpdb;
+                $result = $wpdb->get_var("SELECT 1"); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- a health check: whether the database answers
+                // The database name is half of a direct connection, and the
+                // one value site_database_read redacts from every row; this
+                // free read handed it back until 2026-09-22. The server
+                // version is not a credential.
+                $out = [
+                    'test_type' => $test_type,
+                    'success' => $result === '1',
+                ];
+                if (is_object($wpdb) && method_exists($wpdb, 'db_version')) {
+                    $version = $wpdb->db_version();
+                    if (is_string($version) && $version !== '') {
+                        $out['server_version'] = $version;
+                    }
+                }
+                return $out;
+                
+            default:
+                throw new Exception("Unknown test type: {$test_type}"); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- the error text of a JSON answer to the API, never printed in a page
+        }
+    }
+
+    /**
+     * Create a page via webhook
+     * Wrapper around create_post with post_type=page
+     */
+    /** A page by its address, as the commands find it (WebMaven_WordPress_Commands::page_by_path). */
+    private static function page_by_path($path, $output = OBJECT, $post_type = 'page', $lang = '') {
+        return WebMaven_WordPress_Commands::page_by_path($path, $output, $post_type, $lang);
+    }
+
+    public function webhook_create_page($params) {
+        // A language tag keeps its case (pt-BR); anything else is no language.
+        $lang = WebMaven_Language_Tag::clean($params['lang'] ?? '');
+
+        // Map page parameters to post parameters. The content is cleaned by
+        // create_post (sanitize_llm_content), which keeps the designed markup.
+        $post_params = [
+            'title' => isset($params['title']) && is_scalar($params['title']) ? sanitize_text_field((string) $params['title']) : 'New Page',
+            'content' => isset($params['content']) && is_scalar($params['content']) ? (string) $params['content'] : '',
+            'status' => WebMaven_WordPress_Commands::remote_post_status($params['status'] ?? 'draft', WebMaven_WordPress_Commands::WRITE_STATUSES),
+            'post_type' => 'page'
+        ];
+
+        // Optional parameters
+        if (isset($params['slug']) && is_scalar($params['slug'])) {
+            $post_params['post_name'] = sanitize_title($params['slug']);
+
+            // A draft at the address the page takes: with upsert, create_post
+            // updates it in place; without, it goes to the trash (never
+            // deleted for good), which frees the address.
+            $requested_slug = sanitize_title($params['slug']);
+            $existing_page = self::page_by_path($requested_slug, OBJECT, 'page', $lang);
+            // Never delete one of WooCommerce's own pages, even as a draft, and
+            // never delete anything on a site whose existing content is
+            // protected (protect_existing: the owner's drafts stay).
+            // WordPress's untouched privacy draft is replaced in place instead
+            // (create_post), so the privacy page keeps its id.
+            if (empty($params['upsert']) && empty($params['protect_existing']) && empty($params['candidate']) && $existing_page && in_array($existing_page->post_status, ['draft', 'auto-draft'])
+                && !(class_exists('WebMaven_Default_Content') && WebMaven_Default_Content::untouched_kind($existing_page) !== null)
+                && !in_array((int) $existing_page->ID, $this->woocommerce_page_ids(), true)
+                && current_user_can('delete_post', (int) $existing_page->ID)
+                && WebMaven_WordPress_Commands::trash_is_on()) {
+                $draft_id = (int) $existing_page->ID;
+                WebMaven_Content_Gate::save(function () use ($draft_id) { return wp_trash_post($draft_id); });
+            }
+        }
+        if (isset($params['excerpt'])) {
+            $post_params['excerpt'] = sanitize_textarea_field(is_scalar($params['excerpt']) ? (string) $params['excerpt'] : '');
+        }
+        if (isset($params['parent'])) {
+            $post_params['post_parent'] = intval($params['parent']);
+        }
+        if (isset($params['template'])) {
+            $post_params['page_template'] = sanitize_text_field(is_scalar($params['template']) ? (string) $params['template'] : '');
+        }
+        if (isset($params['menu_order'])) {
+            $post_params['menu_order'] = intval($params['menu_order']);
+        }
+        // Opt-in upsert-by-slug: an existing published page with this slug is
+        // updated in place instead of spawning a -2 sibling (see create_post).
+        if (!empty($params['upsert'])) {
+            $post_params['upsert'] = true;
+        }
+        // A connected site (the owner's existing WordPress): the first build
+        // leaves the owner's pages alone and saves its version as a draft
+        // (see create_post, 2026-09-22).
+        if (!empty($params['protect_existing'])) {
+            $post_params['protect_existing'] = true;
+        }
+        // A new design's page waits as a draft for the design switch (see create_post).
+        if (!empty($params['candidate'])) {
+            $post_params['candidate'] = true;
+        }
+        // A site in several languages: the language of this page (see create_post).
+        if ($lang !== '') {
+            $post_params['lang'] = $lang;
+        }
+        // The planned page this is, and when WPMaven last wrote it (a publish
+        // run again parks a page edited since): see create_post.
+        if (isset($params['wm_page']) && is_string($params['wm_page']) && $params['wm_page'] !== '') {
+            $post_params['wm_page'] = sanitize_title($params['wm_page']);
+        }
+        if (isset($params['if_unmodified_since']) && is_string($params['if_unmodified_since'])) {
+            $post_params['if_unmodified_since'] = sanitize_text_field($params['if_unmodified_since']);
+        }
+        // Optional fullhtml flag (default true, see create_post): explicit
+        // false keeps wpautop formatting for regular prose pages.
+        if (isset($params['fullhtml'])) {
+            $post_params['fullhtml'] = (bool) $params['fullhtml'];
+        }
+        // The page's featured image (2026-09-24), which create_post sets: the
+        // library id of the image the API copied with this change, or a web
+        // address the site downloads. Anything else is ignored.
+        if (!empty($params['featured_image_id']) && intval($params['featured_image_id']) > 0) {
+            $post_params['featured_image_id'] = intval($params['featured_image_id']);
+        } elseif (!empty($params['featured_image_url']) && is_string($params['featured_image_url'])
+            && preg_match('#^https?://#i', $params['featured_image_url'])) {
+            $post_params['featured_image_url'] = esc_url_raw($params['featured_image_url']);
+        }
+
+        // Create the page using the existing create_post method. The answer
+        // carries the slug WordPress gave it.
+        $result = $this->create_post($post_params);
+
+        // Handle meta description if provided
+        if (isset($params['meta_description']) && !empty($result['post_id'])) {
+            $meta_description = sanitize_text_field(is_scalar($params['meta_description']) ? (string) $params['meta_description'] : '');
+            update_post_meta($result['post_id'], '_yoast_wpseo_metadesc', $meta_description);
+            // Also set generic meta description for non-Yoast sites
+            update_post_meta($result['post_id'], '_meta_description', $meta_description);
+        }
+
+        return $result;
+    }
+
+    /**
+     * The media type of a file's bytes: PHP's fileinfo when it is there;
+     * without it, the image formats PHP reads itself, and an SVG by its
+     * opening tag (rebuilt as drawing only before it is saved). '' when
+     * neither can tell.
+     */
+    private static function detected_mime(string $bytes): string {
+        if (class_exists('finfo')) {
+            $finfo = new \finfo(FILEINFO_MIME_TYPE);
+            $mime = $finfo->buffer($bytes);
+            return is_string($mime) ? $mime : '';
+        }
+        if (function_exists('getimagesizefromstring')) {
+            $info = @getimagesizefromstring($bytes);
+            if (is_array($info) && !empty($info['mime']) && is_string($info['mime'])) {
+                return $info['mime'];
+            }
+        }
+        if (preg_match('/^\s*(?:<\?xml[^>]*>\s*)?<svg[\s>]/i', substr($bytes, 0, 1024))) {
+            return 'image/svg+xml';
+        }
+        return '';
+    }
+
+    /**
+     * Upload media file via webhook
+     * Handles base64-encoded image data with metadata
+     */
+    public function webhook_upload_media($params) {
+        if (empty($params['content']) && empty($params['file_content'])) {
+            throw new Exception('Media content is required (content or file_content parameter)');
+        }
+        // The name the API gave the file, as text (kept as the asset's name
+        // below), and the same name made safe for a file on disk.
+        $given_name = isset($params['filename']) && is_scalar($params['filename']) ? sanitize_text_field((string) $params['filename']) : '';
+        $filename = sanitize_file_name($given_name);
+        if (empty($given_name) || $filename === '') {
+            throw new Exception('Filename is required');
+        }
+
+        if (!current_user_can('upload_files')) {
+            throw new Exception('Insufficient permissions to upload files');
+        }
+
+        // Get base64 content (support both parameter names)
+        $base64_content = $params['content'] ?? $params['file_content'];
+
+        // Decode first, validate before writing to disk
+        $decoded = is_string($base64_content) ? base64_decode($base64_content) : false;
+        if ($decoded === false) {
+            throw new Exception('Invalid base64 content');
+        }
+
+        // Check decoded size (10MB max)
+        if (strlen($decoded) > 10 * 1024 * 1024) {
+            throw new Exception('File exceeds 10MB size limit');
+        }
+
+        // The type is read from the bytes, never from the name.
+        $detected_mime = self::detected_mime($decoded);
+        if ($detected_mime === '') {
+            throw new Exception('The file type could not be recognised on this site.');
+        }
+        $allowed_mimes = ['image/jpeg', 'image/png', 'image/gif', 'image/webp', 'image/svg+xml'];
+        if (!in_array($detected_mime, $allowed_mimes, true)) {
+            throw new Exception("File type not allowed: {$detected_mime}"); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- the error text of a JSON answer to the API, never printed in a page
+        }
+        // A name and content that disagree about SVG (picture bytes named
+        // .svg, or an SVG under a picture's name) are refused: the file would
+        // be stored as one type and served as the other. A photo under
+        // another photo format's name is renamed by WordPress itself.
+        $named_svg = (bool) preg_match('/\.svgz?$/i', $filename);
+        if ($named_svg !== ($detected_mime === 'image/svg+xml')) {
+            throw new Exception('The file\'s name and its content are not the same type (' . ($named_svg ? 'named .svg, it is not an SVG' : 'an SVG, it is not named .svg') . '). Nothing was uploaded.'); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- the error text of a JSON answer to the API, never printed in a page
+        }
+
+        // An SVG is an XML document that can carry scripts, event handlers,
+        // javascript: links or embedded HTML, so it is rebuilt as drawing
+        // only before it is saved (WebMaven_SVG: wp_kses with an SVG
+        // allowlist). A file with nothing drawable left is refused.
+        if ($detected_mime === 'image/svg+xml') {
+            $decoded = WebMaven_SVG::clean($decoded);
+            if ($decoded === null) {
+                throw new Exception('The SVG has nothing WPMaven can keep as a picture (only shapes, paths, gradients and text are kept)');
+            }
+        }
+
+        // Create temporary file AFTER validation
+        $temp_file = wp_tempnam($filename);
+        file_put_contents($temp_file, $decoded);
+
+        // The type the bytes are, never the one a parameter or the name says.
+        $mime_type = $detected_mime;
+
+        // Prepare file array for wp_handle_sideload
+        $file_array = [
+            'name' => $filename,
+            'tmp_name' => $temp_file,
+            'type' => $mime_type,
+            'error' => 0,
+            'size' => filesize($temp_file)
+        ];
+
+        // Use wp_handle_sideload instead of wp_handle_upload for programmatic uploads
+        require_once ABSPATH . 'wp-admin/includes/file.php';
+        require_once ABSPATH . 'wp-admin/includes/image.php';
+
+        // WordPress rejects .svg uploads by default (get_allowed_mime_types()
+        // excludes SVG), so wp_handle_sideload would refuse our cleaned brand
+        // logo with "file type not permitted" — silently losing custom_logo.
+        // Pass an explicit mimes allowlist for THIS sideload and, for SVG, force
+        // the ext/type so wp_check_filetype_and_ext doesn't second-guess the
+        // real-mime across libmagic versions. Filter is removed right after, so
+        // we never globally enable SVG uploads in the media library.
+        $sideload_mimes = [
+            'jpg|jpeg|jpe' => 'image/jpeg',
+            'png'          => 'image/png',
+            'gif'          => 'image/gif',
+            'webp'         => 'image/webp',
+            'svg'          => 'image/svg+xml',
+        ];
+        $is_svg = $detected_mime === 'image/svg+xml';
+        $svg_filetype_fix = static function ($data, $file, $filename, $allowed_mimes) use ($is_svg) {
+            if ($is_svg && preg_match('/\.svg$/i', (string) $filename)) {
+                $data['ext']  = 'svg';
+                $data['type'] = 'image/svg+xml';
+                if (empty($data['proper_filename'])) {
+                    $data['proper_filename'] = $filename;
+                }
+            }
+            return $data;
+        };
+        add_filter('wp_check_filetype_and_ext', $svg_filetype_fix, 10, 4);
+        $upload = wp_handle_sideload($file_array, ['test_form' => false, 'mimes' => $sideload_mimes]);
+        remove_filter('wp_check_filetype_and_ext', $svg_filetype_fix, 10);
+
+        if (isset($upload['error'])) {
+            wp_delete_file($temp_file);
+            throw new Exception('Upload failed: ' . $upload['error']); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- the error text of a JSON answer to the API, never printed in a page
+        }
+
+        // Create attachment
+        $attachment = [
+            'post_mime_type' => $upload['type'],
+            'post_title' => isset($params['title']) && is_scalar($params['title']) ? sanitize_text_field((string) $params['title']) : sanitize_file_name(pathinfo($given_name, PATHINFO_FILENAME)),
+            'post_content' => isset($params['description']) && is_scalar($params['description']) ? sanitize_textarea_field((string) $params['description']) : '',
+            'post_excerpt' => isset($params['caption']) && is_scalar($params['caption']) ? sanitize_textarea_field((string) $params['caption']) : '',
+            'post_status' => 'inherit'
+        ];
+
+        $attachment_id = wp_insert_attachment($attachment, $upload['file']);
+
+        if (is_wp_error($attachment_id)) {
+            throw new Exception('Failed to create attachment: ' . $attachment_id->get_error_message()); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- the error text of a JSON answer to the API, never printed in a page
+        }
+
+        // Generate attachment metadata (thumbnails, etc.)
+        $attachment_data = wp_generate_attachment_metadata($attachment_id, $upload['file']);
+        wp_update_attachment_metadata($attachment_id, $attachment_data);
+
+        // Set alt text if provided
+        if (!empty($params['alt']) && is_scalar($params['alt'])) {
+            update_post_meta($attachment_id, '_wp_attachment_image_alt', sanitize_text_field((string) $params['alt']));
+        }
+
+        // The name the API uploaded the file under ("story-farm.png", a
+        // genstudio asset), so wm_ledger_probe finds it again by that name
+        // whatever WordPress renamed the file to.
+        update_post_meta($attachment_id, '_webmaven_asset_name', sanitize_text_field((string) $params['filename']));
+
+        // Get all image sizes
+        $sizes = [];
+        if (wp_attachment_is_image($attachment_id)) {
+            $image_sizes = ['thumbnail', 'medium', 'medium_large', 'large', 'full'];
+            foreach ($image_sizes as $size) {
+                $image_src = wp_get_attachment_image_src($attachment_id, $size);
+                if ($image_src) {
+                    $sizes[$size] = [
+                        'url' => $image_src[0],
+                        'width' => $image_src[1],
+                        'height' => $image_src[2]
+                    ];
+                }
+            }
+        }
+
+        return [
+            'success' => true,
+            'id' => $attachment_id,
+            'url' => $upload['url'],
+            // The file's name only: where the site keeps its files stays on the site.
+            'file' => wp_basename((string) $upload['file']),
+            'mime_type' => $upload['type'],
+            'title' => get_the_title($attachment_id),
+            'alt' => get_post_meta($attachment_id, '_wp_attachment_image_alt', true),
+            'sizes' => $sizes
+        ];
+    }
+
+    /**
+     * Discover plugin details and capabilities
+     * Returns information about installed plugins and their features
+     */
+    public function webhook_discover_plugin_details($params) {
+        // A folder name or a plugin file (woocommerce/woocommerce.php), as text.
+        $plugin_slug = $params['plugin_slug'] ?? $params['slug'] ?? '';
+        $plugin_slug = is_scalar($plugin_slug) ? sanitize_text_field((string) $plugin_slug) : '';
+
+        if (!function_exists('get_plugins')) {
+            require_once ABSPATH . 'wp-admin/includes/plugin.php';
+        }
+
+        $all_plugins = get_plugins();
+        $active_plugins = get_option('active_plugins', []);
+
+        // If specific plugin requested
+        if (!empty($plugin_slug)) {
+            $plugin_details = null;
+            $plugin_file = null;
+
+            foreach ($all_plugins as $file => $data) {
+                // Match by slug (folder name) or by plugin file
+                $folder = dirname($file);
+                if ($folder === '.' ) {
+                    $folder = basename($file, '.php');
+                }
+                if ($folder === $plugin_slug || $file === $plugin_slug || strpos($file, $plugin_slug) !== false) {
+                    $plugin_file = $file;
+                    $plugin_details = $data;
+                    break;
+                }
+            }
+
+            if (!$plugin_details) {
+                return [
+                    'success' => false,
+                    'error' => "Plugin not found: {$plugin_slug}",
+                    'installed_plugins' => array_keys($all_plugins)
+                ];
+            }
+
+            $is_active = in_array($plugin_file, $active_plugins);
+
+            // Try to discover plugin-specific capabilities
+            $capabilities = $this->discover_plugin_capabilities($plugin_slug, $plugin_file, $is_active);
+
+            return [
+                'success' => true,
+                'plugin' => [
+                    'name' => $plugin_details['Name'] ?? '',
+                    'slug' => $plugin_slug,
+                    'version' => $plugin_details['Version'] ?? '',
+                    'description' => $plugin_details['Description'] ?? '',
+                    'author' => $plugin_details['Author'] ?? '',
+                    'plugin_file' => $plugin_file,
+                    'is_active' => $is_active,
+                    'capabilities' => $capabilities
+                ]
+            ];
+        }
+
+        // Return all installed plugins with rich capability data
+        $plugins_list = [];
+        foreach ($all_plugins as $file => $data) {
+            $folder = dirname($file);
+            if ($folder === '.') {
+                $folder = basename($file, '.php');
+            }
+            $is_active = in_array($file, $active_plugins);
+            $plugin_entry = [
+                'name' => $data['Name'] ?? '',
+                'slug' => $folder,
+                'version' => $data['Version'] ?? '',
+                'description' => wp_strip_all_tags($data['Description'] ?? ''),
+                'is_active' => $is_active,
+            ];
+            if ($is_active) {
+                $caps = $this->discover_plugin_capabilities($folder, $file, true);
+                $plugin_entry['shortcodes'] = array_values(array_unique($caps['shortcodes'] ?? []));
+                $plugin_entry['blocks'] = $caps['blocks'] ?? [];
+                $plugin_entry['supports'] = $caps['supports'] ?? [];
+            }
+            $plugins_list[] = $plugin_entry;
+        }
+
+        // Scan all registered shortcodes (gives us tags even for plugins we don't hardcode)
+        $all_shortcodes = $this->discover_all_shortcodes($all_plugins, $active_plugins);
+
+        // Scan all registered blocks (non-core)
+        $all_blocks = $this->discover_all_blocks();
+
+        // List available resource creation actions
+        $resource_actions = ['create_form'];
+        if (class_exists('WC_Product')) {
+            $resource_actions[] = 'woocommerce_create_product';
+        }
+
+        return [
+            'success' => true,
+            'plugins' => $plugins_list,
+            'shortcodes' => $all_shortcodes,
+            'blocks' => $all_blocks,
+            'resource_actions' => $resource_actions,
+            'count' => count($plugins_list)
+        ];
+    }
+
+    /**
+     * Discover capabilities for specific plugins
+     */
+    public function discover_plugin_capabilities($slug, $plugin_file, $is_active) {
+        $capabilities = [
+            'shortcodes' => [],
+            'blocks' => [],
+            'widgets' => [],
+            'settings_page' => null,
+            'supports' => []
+        ];
+
+        if (!$is_active) {
+            return $capabilities;
+        }
+
+        // Common plugin capability mappings
+        $plugin_capabilities = [
+            'elementor' => [
+                'supports' => ['page_builder', 'widgets', 'templates'],
+                'settings_page' => 'elementor'
+            ],
+            'wpforms' => [
+                'shortcodes' => ['wpforms'],
+                'blocks' => ['wpforms/form-selector'],
+                'supports' => ['forms', 'drag_drop_builder']
+            ],
+            'wpforms-lite' => [
+                'shortcodes' => ['wpforms'],
+                'blocks' => ['wpforms/form-selector'],
+                'supports' => ['forms', 'drag_drop_builder']
+            ],
+            'contact-form-7' => [
+                'shortcodes' => ['contact-form-7', 'contact-form'],
+                'supports' => ['forms']
+            ],
+            'woocommerce' => [
+                'shortcodes' => ['products', 'product', 'product_page', 'product_category', 'add_to_cart', 'cart', 'checkout'],
+                'supports' => ['ecommerce', 'products', 'cart', 'checkout', 'payments']
+            ],
+            'yoast' => [
+                'supports' => ['seo', 'meta_tags', 'sitemap', 'breadcrumbs']
+            ],
+            'wordpress-seo' => [
+                'supports' => ['seo', 'meta_tags', 'sitemap', 'breadcrumbs']
+            ],
+            'wp-smushit' => [
+                'supports' => ['image_optimization', 'lazy_loading', 'webp']
+            ],
+            'smush' => [
+                'supports' => ['image_optimization', 'lazy_loading', 'webp']
+            ]
+        ];
+
+        if (isset($plugin_capabilities[$slug])) {
+            $capabilities = array_merge($capabilities, $plugin_capabilities[$slug]);
+        }
+
+        // Try to discover shortcodes registered by the plugin
+        global $shortcode_tags;
+        if (!empty($shortcode_tags)) {
+            foreach ($shortcode_tags as $tag => $callback) {
+                // Check if callback is related to this plugin
+                if (is_array($callback) && is_object($callback[0])) {
+                    $class_name = get_class($callback[0]);
+                    if (stripos($class_name, str_replace('-', '', $slug)) !== false) {
+                        $capabilities['shortcodes'][] = $tag;
+                    }
+                }
+            }
+        }
+
+        return $capabilities;
+    }
+
+    /**
+     * Scan all registered shortcodes and map them to their owning plugin.
+     */
+    public function discover_all_shortcodes($all_plugins, $active_plugins) {
+        global $shortcode_tags;
+        if (empty($shortcode_tags)) return [];
+
+        // WordPress core shortcodes to skip
+        $core_tags = ['gallery', 'caption', 'embed', 'wp_caption', 'audio', 'video', 'playlist'];
+
+        // Build a map: class-file → plugin slug
+        // Both sides resolved and normalized: the plugins folder may be a
+        // link, and Windows paths use backslashes.
+        $plugins_real = realpath(WP_PLUGIN_DIR);
+        $plugin_dir = trailingslashit(wp_normalize_path($plugins_real !== false ? $plugins_real : WP_PLUGIN_DIR));
+        $class_to_slug = [];
+
+        $shortcodes = [];
+        foreach ($shortcode_tags as $tag => $callback) {
+            if (in_array($tag, $core_tags, true)) continue;
+
+            $plugin_slug = null;
+
+            // Resolve callback to a file path, then match to plugin directory
+            try {
+                if (is_array($callback) && is_object($callback[0])) {
+                    $ref = new ReflectionClass($callback[0]);
+                    $file = $ref->getFileName();
+                } elseif (is_string($callback) && function_exists($callback)) {
+                    $ref = new ReflectionFunction($callback);
+                    $file = $ref->getFileName();
+                } else {
+                    $file = null;
+                }
+
+                if ($file) {
+                    $file_real = realpath($file);
+                    $file = wp_normalize_path($file_real !== false ? $file_real : $file);
+                }
+                if ($file && strpos($file, $plugin_dir) === 0) {
+                    $relative = substr($file, strlen($plugin_dir));
+                    $parts = explode('/', $relative);
+                    $plugin_slug = $parts[0] ?? null;
+                }
+            } catch (Exception $e) {
+                // Reflection failed — skip
+            }
+
+            $shortcodes[] = [
+                'tag' => $tag,
+                'plugin' => $plugin_slug,
+            ];
+        }
+
+        return $shortcodes;
+    }
+
+    /**
+     * Scan all registered Gutenberg blocks (non-core).
+     */
+    public function discover_all_blocks() {
+        if (!class_exists('WP_Block_Type_Registry')) return [];
+
+        $registry = WP_Block_Type_Registry::get_instance();
+        $blocks = [];
+
+        foreach ($registry->get_all_registered() as $name => $block) {
+            // Skip core blocks
+            if (strpos($name, 'core/') === 0) continue;
+
+            $blocks[] = [
+                'name' => $name,
+                'title' => $block->title ?? $name,
+                'description' => $block->description ?? '',
+                'category' => $block->category ?? '',
+                'plugin' => explode('/', $name)[0],
+            ];
+        }
+
+        return $blocks;
+    }
+
+    /**
+     * Check if WooCommerce is active
+     */
+    public function webhook_woocommerce_is_active() {
+        $is_active = class_exists('WooCommerce') || in_array('woocommerce/woocommerce.php', apply_filters('active_plugins', get_option('active_plugins'))); // phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound -- WordPress's list of active plugins, read as WooCommerce documents it
+
+        return [
+            'success' => true,
+            'active' => $is_active,
+            'version' => $is_active && defined('WC_VERSION') ? WC_VERSION : null
+        ];
+    }
+
+    /**
+     * Get WooCommerce store currency
+     */
+    public function webhook_woocommerce_get_currency() {
+        if (!function_exists('get_woocommerce_currency')) {
+            return [
+                'success' => false,
+                'error' => 'WooCommerce is not active'
+            ];
+        }
+
+        return [
+            'success' => true,
+            'currency' => get_woocommerce_currency(),
+            'currency_symbol' => get_woocommerce_currency_symbol()
+        ];
+    }
+
+    /**
+     * Create a WooCommerce product
+     *
+     * Backward compatible: numeric `price` and the `categories` array keep
+     * working exactly as before. Additive fields:
+     * - price may be a display string ("$28", "€2,400", "28"): the amount is
+     *   parsed out (see parse_display_price). The currency the string names
+     *   is information only: this action never writes the store currency
+     *   (2026-09-30; only the Store currency setting and the build's first
+     *   set do, capabilities/store-currency.php). The result says which
+     *   currency the store sells in (store_currency), which one the string
+     *   named (price_currency), and currency_mismatch when they differ.
+     * - category (singular): the product's category, a slug (the build's)
+     *   or a name, its product_cat term found or made by slug and assigned.
+     *   A term made from a slug is named in the language's own
+     *   capitalization ("camisas-a-medida": "Camisas a medida"); a name is
+     *   used as given (product_category_id).
+     * - language (2026-11-05): the language the build writes the site in (a
+     *   tag or a WordPress locale), for that name; absent, the site's main
+     *   language (its languages, else its WordPress language).
+     * - category_description (2026-10-19): the words the design gives that
+     *   category, written on its term only while it has no description of
+     *   its own (the owner's words are never replaced); ignored when empty.
+     * - options: declares a VARIABLE product — one attribute per option set,
+     *   one variation per value combination, each variation priced base price
+     *   plus the sum of its values' deltas.
+     *   Shape: [{attribute: 'Size', values: ['S', {name: 'XL', delta: 4}]}]
+     *
+     * Upsert: re-applying a site must be idempotent, so a call whose product
+     * already exists UPDATES it (same id, permalink and add-to-cart URL)
+     * instead of creating a duplicate. The key is the SKU when one is sent,
+     * otherwise the product name among the products this action created
+     * (marked with _webmaven_product_key). A product without the marker
+     * (made before the marker existed, or by hand) is adopted only when no
+     * SKU is sent, no marked product matches, and it is the ONLY unmarked,
+     * non-trashed product whose name is exactly the requested one (trimmed,
+     * same case): it is marked and updated in place. Two or more such
+     * products are ambiguous, so a new product is created, as before. A
+     * variable product's variations follow the declared options: each one is
+     * keyed by its attribute values (_webmaven_variant_key), a re-apply updates the
+     * variations that still exist IN PLACE (same id, so anything mapped to a
+     * variation keeps pointing at it), creates the new ones and deletes only
+     * the ones no longer declared.
+     * - menu_order: the catalog position (the designed card order).
+     * - card_slots: {key: text} per-product card copy, stored as
+     *   _webmaven_card_slot_<key> meta that the generated theme prints.
+     * - pod: print-on-demand data, never shown on the site:
+     *   {printful_product_id, technique, variants: [{options: {Color: 'Black',
+     *   Size: 'M'}, printful_variant_id, files: [{placement, url, position}],
+     *   artwork_hash}]}. Each variant lands as _webmaven_pod meta on the variation
+     *   whose attribute values match its options (on the product itself for a
+     *   simple product).
+     * The result carries created: true|false, adopted: true|false and
+     * variations: [{id, key, printful_variant_id}].
+     * - slug: the product's design key (its slug in the site plan), kept as
+     *   _webmaven_product_slug by every call that names it; a product is found by
+     *   it after its SKU and before its name.
+     * - media_only: true (a new design): see product_media_only().
+     *
+     * WPMaven's own catalog writer: it runs with the printed product guards
+     * standing aside (WebMaven_Pod_Guards::trusted), since it writes the
+     * print data and the options those guards keep.
+     */
+    public function webhook_woocommerce_create_product($params) {
+        $params = is_array($params) ? $params : [];
+        // What WooCommerce's own product screen asks to add or change a published product.
+        WebMaven_Remote_Caps::check('publish_products', 'add or change the store\'s products');
+        WebMaven_Remote_Caps::check('edit_others_products', 'add or change the store\'s products');
+        $run = function () use ($params) {
+            return !empty($params['media_only']) ? $this->product_media_only($params) : $this->upsert_product($params);
+        };
+        return class_exists('WebMaven_Pod_Guards') ? WebMaven_Pod_Guards::trusted($run) : $run();
+    }
+
+    /**
+     * A product category's description from the design (category_description),
+     * set only while the term has none: a category page shows it under its
+     * name. Limited HTML, at most 2,000 characters.
+     */
+    private function describe_product_category(int $term_id, $text): void {
+        $text = is_string($text) ? trim($text) : '';
+        if ($term_id <= 0 || $text === '') {
+            return;
+        }
+        $term = get_term($term_id, 'product_cat');
+        if (!$term || is_wp_error($term) || trim((string) $term->description) !== '') {
+            return;
+        }
+        $text = function_exists('mb_substr') ? mb_substr($text, 0, 2000) : substr($text, 0, 2000);
+        $text = trim(force_balance_tags(wp_kses_post($text)));
+        if ($text !== '') {
+            wp_update_term($term_id, 'product_cat', ['description' => $text]);
+        }
+    }
+
+    /**
+     * The product_cat term a product's `category` names, made when the store
+     * has none: a slug, as the build sends it
+     * ("camisas-a-medida"), names it in the language's own capitalization
+     * (category_name_from_slug, in $language, else the site's main
+     * language); a name ("Robes de soirée", "Zapatillas Nike",
+     * "Maßgeschneiderte Hemden") is used as given. Found and made by its slug
+     * either way: a category the store has keeps its name. 0 when there is
+     * none to have.
+     */
+    private function product_category_id(string $category, string $language = ''): int {
+        $given = trim($category);
+        $slug = sanitize_title($given);
+        if ($slug === '') {
+            return 0;
+        }
+        $term = term_exists($slug, 'product_cat');
+        if (!$term) {
+            $name = $given === $slug
+                ? self::category_name_from_slug($slug, trim($language) !== '' ? $language : self::site_language())
+                : sanitize_text_field($given);
+            $term = wp_insert_term($name !== '' ? $name : $slug, 'product_cat', ['slug' => $slug]);
+        }
+        if (!$term || is_wp_error($term)) {
+            return 0;
+        }
+        return (int) (is_array($term) ? $term['term_id'] : $term);
+    }
+
+    /** The site's main language: its WordPress language, else English (an add-on answers with the main one of a site in several languages). */
+    private static function site_language(): string {
+        $site = function_exists('get_option') ? (string) get_option('WPLANG', '') : '';
+        return (string) apply_filters('webmaven_site_main_language', $site !== '' ? $site : 'en');
+    }
+
+    /**
+     * The words German and Luxembourgish write in lowercase inside a name
+     * (articles, prepositions, conjunctions), as a slug spells them (its
+     * marks dropped: "fur" and "fuer" for "für") and with their marks. They
+     * capitalize every noun, so any other word of a name made from a slug
+     * keeps its capital (category_name_from_slug).
+     */
+    const CATEGORY_LOWER_WORDS = [
+        'de' => ['ab', 'aber', 'als', 'am', 'an', 'auf', 'aus', 'bei', 'beim', 'bis', 'das', 'dem', 'den', 'der', 'des', 'die', 'durch', 'ein', 'eine', 'einem', 'einen', 'einer', 'eines', 'fuer', 'fur', 'für', 'gegen', 'hinter', 'im', 'in', 'ins', 'mit', 'nach', 'neben', 'ohne', 'oder', 'seit', 'sowie', 'ueber', 'uber', 'über', 'um', 'und', 'unter', 'vom', 'von', 'vor', 'waehrend', 'wahrend', 'während', 'wie', 'zu', 'zum', 'zur', 'zwischen'],
+        'lb' => ['a', 'an', 'aus', 'bei', 'bis', 'd', 'dat', 'de', 'dei', 'déi', 'dem', 'den', 'der', 'duerch', 'e', 'em', 'ëm', 'en', 'eng', 'engem', 'enger', 'enner', 'ënner', 'fir', 'geint', 'géint', 'iwwer', 'mat', 'mee', 'no', 'oder', 'op', 'ouni', 'vir', 'virun', 'vun', 'wei', 'wéi', 'zu', 'zum', 'zur'],
+    ];
+
+    /**
+     * A category's name made from its slug, in the language's own
+     * capitalization. Most languages write a
+     * category name in sentence case, its first word capitalized
+     * ("camisas-a-medida": "Camisas a medida", "robes-de-soiree": "Robes de
+     * soiree", "handmade-gifts": "Handmade gifts"), Dutch with its "IJ"
+     * ("IJzeren potten"), Turkish and Azerbaijani with their dotted "İ".
+     * German and Luxembourgish capitalize every noun: every word but their
+     * lowercase ones (CATEGORY_LOWER_WORDS) keeps a capital ("Geschenke fuer
+     * Kinder"). A letter is only ever made a capital, never a small one. A
+     * WordPress slug of a name in another alphabet (percent-encoded) reads in
+     * its own letters; a script without capitals (Hebrew, Arabic) stays as
+     * written. The site generator names a category the same way.
+     */
+    public static function category_name_from_slug(string $slug, string $language = ''): string {
+        $words = [];
+        foreach (explode('-', $slug) as $word) {
+            if ($word === '') {
+                continue;
+            }
+            if (strpos($word, '%') !== false) {
+                $own = rawurldecode($word);
+                if (preg_match('//u', $own)) {
+                    $word = $own;
+                }
+            }
+            $words[] = $word;
+        }
+        $parts = preg_split('/[_\-]/', strtolower(trim($language)));
+        $base = $parts[0] ?? '';
+        $lower = self::CATEGORY_LOWER_WORDS[$base] ?? null;
+        foreach ($words as $i => $word) {
+            if ($i === 0 || ($lower !== null && !in_array($word, $lower, true))) {
+                $words[$i] = self::capital_first($word, $base);
+            }
+        }
+        return implode(' ', $words);
+    }
+
+    /** A word with its first letter a capital: Turkish and Azerbaijani "i" is "İ", a Dutch "ij" is "IJ". */
+    private static function capital_first(string $word, string $base): string {
+        if (($base === 'tr' || $base === 'az') && strncmp($word, 'i', 1) === 0) {
+            return 'İ' . substr($word, 1);
+        }
+        if ($base === 'nl' && strncmp($word, 'ij', 2) === 0) {
+            return 'IJ' . substr($word, 2);
+        }
+        if (function_exists('mb_substr') && function_exists('mb_strtoupper')) {
+            return mb_strtoupper(mb_substr($word, 0, 1, 'UTF-8'), 'UTF-8') . mb_substr($word, 1, null, 'UTF-8');
+        }
+        return ucfirst($word);
+    }
+
+    /** woocommerce_create_product's upsert (see above). */
+    private function upsert_product($params) {
+        if (!function_exists('wc_get_product')) {
+            return [
+                'success' => false,
+                'error' => 'WooCommerce is not active'
+            ];
+        }
+
+        // The product's name, SKU and status, cleaned once: every use below
+        // (the lookups, the upsert key, the product itself) reads these. A
+        // SKU or a status that is not text is not sent.
+        $params['name'] = isset($params['name']) && is_scalar($params['name']) ? sanitize_text_field((string) $params['name']) : '';
+        if (isset($params['sku']) && is_scalar($params['sku'])) {
+            $params['sku'] = sanitize_text_field((string) $params['sku']);
+        } else {
+            unset($params['sku']);
+        }
+        if (isset($params['status']) && is_scalar($params['status'])) {
+            $params['status'] = WebMaven_WordPress_Commands::remote_post_status($params['status'], WebMaven_WordPress_Commands::WRITE_STATUSES);
+        } else {
+            unset($params['status']);
+        }
+
+        if (empty($params['name'])) {
+            return [
+                'success' => false,
+                'error' => 'Product name is required'
+            ];
+        }
+
+        try {
+            $options = (!empty($params['options']) && is_array($params['options'])) ? $params['options'] : [];
+            $is_variable = !empty($options) && class_exists('WC_Product_Variable');
+
+            // Upsert: the product this call re-applies, if it exists; else,
+            // without a SKU, the one unmarked product with exactly this name.
+            $existing_id = $this->find_upsert_product_id($params);
+            $adopted = false;
+            // A connected site (the owner's existing WordPress, 2026-09-22):
+            // with protect_existing the owner's own product with this name is
+            // never adopted or rewritten. Ours is saved as a DRAFT beside it,
+            // the answer names theirs (left_alone), and a build run again
+            // updates that draft (found by its marker above).
+            $protect = !empty($params['protect_existing']);
+            $no_sku = trim((string) ($params['sku'] ?? '')) === '';
+            $left_alone = null;
+            if ($protect && $no_sku) {
+                $theirs = $this->find_owner_product_id($params['name']);
+                if ($theirs && $theirs !== $existing_id) {
+                    $left_alone = [
+                        'id' => $theirs,
+                        'title' => trim((string) get_post_field('post_title', $theirs, 'raw')),
+                        'status' => (string) get_post_status($theirs),
+                    ];
+                    if (!$existing_id) {
+                        $params['status'] = 'draft';
+                    }
+                }
+            } elseif (!$existing_id && $no_sku) {
+                $existing_id = $this->find_adoptable_product_id($params['name']);
+                $adopted = $existing_id > 0;
+            }
+            $previous = $existing_id ? wc_get_product($existing_id) : null;
+            $was_variable = $previous && $previous->is_type('variable');
+            $old_variation_ids = $was_variable ? array_map('intval', (array) $previous->get_children()) : [];
+
+            // Price: numeric values keep the legacy path untouched; display
+            // strings are parsed into amount + currency (the currency is
+            // only reported back, never written).
+            $base_price = null;
+            $price_currency = null;
+            if (isset($params['price']) && is_scalar($params['price'])) {
+                if (is_numeric($params['price'])) {
+                    $base_price = (float) $params['price'];
+                } else {
+                    $parsed = self::parse_display_price((string) $params['price']);
+                    $base_price = $parsed['amount'];
+                    $price_currency = $parsed['currency'];
+                }
+            }
+
+            if ($existing_id) {
+                // Loading the existing id into the class of the wanted type
+                // converts it on save (WooCommerce rewrites product_type).
+                $product = $is_variable ? new \WC_Product_Variable($existing_id) : new \WC_Product_Simple($existing_id);
+                if ($was_variable && !$is_variable) {
+                    // No longer variable: drop the option attributes.
+                    $product->set_attributes([]);
+                } elseif ($is_variable && !$was_variable) {
+                    // Prices move onto the variations.
+                    $product->set_regular_price('');
+                    $product->set_sale_price('');
+                }
+            } else {
+                $product = $is_variable ? new \WC_Product_Variable() : new \WC_Product_Simple();
+            }
+
+            $product->set_name($params['name']);
+            // An update keeps the owner's status (a product they drafted stays
+            // a draft) unless the call names one. A chat's product is sent as a
+            // draft with keep_status_if_existing: the draft is for a new
+            // product only, and a live product the call updates stays live.
+            $keep_status = $existing_id && !empty($params['keep_status_if_existing']);
+            if (!$keep_status && (!$existing_id || isset($params['status']))) {
+                $product->set_status($params['status'] ?? 'publish');
+            }
+
+            // Virtual offerings (paid bookings sold as products): no shipping
+            // fields at checkout. Mirrors the Playground mock driver.
+            if (!empty($params['virtual'])) {
+                $product->set_virtual(true);
+            }
+
+            // Prices live on the variations for variable products. They are
+            // decimals as WooCommerce writes them (wc_format_decimal, which its
+            // setters apply too): '' still clears one.
+            if (isset($params['regular_price']) && !$is_variable) {
+                $product->set_regular_price(is_scalar($params['regular_price']) ? wc_format_decimal($params['regular_price']) : '');
+            }
+            if (isset($params['price']) && is_scalar($params['price']) && !$is_variable) {
+                if (is_numeric($params['price'])) {
+                    $product->set_regular_price($params['price']);
+                } elseif ($base_price !== null) {
+                    $product->set_regular_price((string) $base_price);
+                }
+            }
+            if (isset($params['sale_price']) && !$is_variable) {
+                $product->set_sale_price(is_scalar($params['sale_price']) ? wc_format_decimal($params['sale_price']) : '');
+            }
+            if (isset($params['description'])) {
+                $product->set_description(wp_kses_post(is_scalar($params['description']) ? (string) $params['description'] : ''));
+            }
+            if (isset($params['short_description'])) {
+                $product->set_short_description(wp_kses_post(is_scalar($params['short_description']) ? (string) $params['short_description'] : ''));
+            }
+            if (isset($params['sku'])) {
+                $product->set_sku($params['sku']);
+            }
+            if (isset($params['stock_quantity']) && is_numeric($params['stock_quantity'])) {
+                $product->set_stock_quantity(wc_stock_amount($params['stock_quantity']));
+                $product->set_manage_stock(true);
+            }
+
+            // Handle categories
+            $category_ids = [];
+            if (!empty($params['categories'])) {
+                foreach ((array) $params['categories'] as $cat_name) {
+                    $cat_name = is_scalar($cat_name) ? sanitize_text_field((string) $cat_name) : '';
+                    if ($cat_name === '') {
+                        continue;
+                    }
+                    $term = get_term_by('name', $cat_name, 'product_cat');
+                    if ($term) {
+                        $category_ids[] = $term->term_id;
+                    } else {
+                        // Create the category
+                        $new_term = wp_insert_term($cat_name, 'product_cat');
+                        if (!is_wp_error($new_term)) {
+                            $category_ids[] = $new_term['term_id'];
+                        }
+                    }
+                }
+            }
+            // Singular category (additive): get-or-create the product_cat
+            // term by slug: the archive filter contract needs a real term.
+            if (!empty($params['category']) && is_scalar($params['category'])) {
+                $cat_id = $this->product_category_id((string) $params['category'], is_string($params['language'] ?? null) ? sanitize_text_field($params['language']) : '');
+                if ($cat_id > 0) {
+                    $category_ids[] = $cat_id;
+                    $this->describe_product_category($cat_id, $params['category_description'] ?? '');
+                }
+            }
+            if (!empty($category_ids)) {
+                $product->set_category_ids(array_values(array_unique($category_ids)));
+            }
+
+            // Variable products: one attribute per declared option set
+            if ($is_variable) {
+                $attributes = [];
+                foreach ($options as $option) {
+                    $attribute = new \WC_Product_Attribute();
+                    $attribute->set_name(sanitize_text_field($option['attribute'] ?? 'Option'));
+                    $attribute->set_options(array_map(function ($value) {
+                        return sanitize_text_field(is_array($value) ? ($value['name'] ?? '') : $value);
+                    }, (array) ($option['values'] ?? [])));
+                    $attribute->set_visible(true);
+                    $attribute->set_variation(true);
+                    $attributes[] = $attribute;
+                }
+                $product->set_attributes($attributes);
+            }
+
+            // Handle images. The product's photo comes by attachment id first
+            // (image_id: the build uploaded it to this site's media library
+            // already), so the site never downloads its own file again; the
+            // URL in images[0] is the fallback for an older API. A product
+            // keeps the photo it has unless the call names one. The answer
+            // says whether the photo was set and, when not, why.
+            $image_named = false;
+            $image_set = false;
+            $image_error = null;
+            // Every image of the call that could not be added, for the answer.
+            $image_errors = [];
+            $named_id = isset($params['image_id']) && is_numeric($params['image_id']) ? (int) $params['image_id'] : 0;
+            if ($named_id > 0) {
+                $image_named = true;
+                if (function_exists('wp_attachment_is_image') && wp_attachment_is_image($named_id)) {
+                    $product->set_image_id($named_id);
+                    $image_set = true;
+                } else {
+                    $image_error = "Attachment {$named_id} is not an image in this site's media library";
+                }
+            }
+            if (!empty($params['images']) && is_array($params['images'])) {
+                $image_ids = [];
+                foreach ($params['images'] as $index => $image) {
+                    $image_url = is_array($image) ? ($image['src'] ?? $image['url'] ?? '') : $image;
+                    $image_url = is_string($image_url) ? esc_url_raw($image_url) : '';
+                    if ($index === 0 && $image_set) {
+                        continue; // the photo is set by id already
+                    }
+                    if (!empty($image_url)) {
+                        if ($index === 0) {
+                            $image_named = true;
+                        }
+                        // Download and attach image (reusing the attachment
+                        // an earlier apply made from the same URL)
+                        $image_id = $this->product_image_id_from_url($image_url, $params['name']);
+                        if ($image_id && !is_wp_error($image_id)) {
+                            if ($index === 0) {
+                                $product->set_image_id($image_id);
+                                $image_set = true;
+                                $image_error = null;
+                            } else {
+                                $image_ids[] = $image_id;
+                            }
+                        } else {
+                            $error_msg = is_wp_error($image_id) ? $image_id->get_error_message() : 'The image could not be downloaded';
+                            $image_errors[] = ['index' => $index, 'error' => $error_msg];
+                            if ($index === 0) {
+                                $image_error = $image_error !== null ? $image_error . '; ' . $error_msg : $error_msg;
+                            }
+                        }
+                    }
+                }
+                if (!empty($image_ids)) {
+                    $product->set_gallery_image_ids($image_ids);
+                }
+            }
+
+            // The designed catalog position and card spec slots:
+            // the theme's product card reads `_webmaven_card_slot_<key>` and Woo sorts
+            // by menu_order; without these every product shows the same sample
+            // card. The API forwards them (short_description already applied above).
+            if (isset($params['menu_order']) && is_numeric($params['menu_order'])) {
+                $product->set_menu_order((int) $params['menu_order']);
+            }
+            foreach ((array) ($params['card_slots'] ?? array()) as $wm_slot_key => $wm_slot_value) {
+                $wm_slot_key = sanitize_key((string) $wm_slot_key);
+                if ($wm_slot_key !== '') {
+                    $product->update_meta_data('_webmaven_card_slot_' . $wm_slot_key, sanitize_text_field((string) $wm_slot_value));
+                }
+            }
+
+            // Every field set above is cleaned (the descriptions through
+            // wp_kses_post); WooCommerce writes the whole product again, and its
+            // other stored text stays as it is (WebMaven_Content_Gate).
+            $product_id = WebMaven_Content_Gate::save(function () use ($product) {
+                return $product->save();
+            });
+
+            // Upsert marker: a later call for the same name finds this product.
+            $upsert_key = self::product_upsert_key($params['name']);
+            if ($upsert_key !== '') {
+                update_post_meta($product_id, self::PRODUCT_KEY_META, $upsert_key);
+            }
+            // The design key: a new design finds the product by it, whatever its name becomes.
+            $design_key = self::design_key_from_params($params);
+            if ($design_key !== '') {
+                update_post_meta($product_id, self::DESIGN_KEY_META, $design_key);
+            }
+
+            // An own product (the owner makes and ships it): its listing is a
+            // sample until they make it real. The marker follows every call.
+            if (!empty($params['sample'])) {
+                update_post_meta($product_id, self::SAMPLE_META, '1');
+            } else {
+                delete_post_meta($product_id, self::SAMPLE_META);
+            }
+
+            // Print-on-demand data (product level).
+            $pod = self::pod_from_params($params['pod'] ?? null);
+            if ($pod !== null) {
+                update_post_meta($product_id, self::POD_PRODUCT_META, wp_json_encode([
+                    'printful_product_id' => $pod['printful_product_id'],
+                    'technique' => $pod['technique'],
+                ]));
+                if (!$is_variable && isset($pod['variants'][''])) {
+                    update_post_meta($product_id, self::POD_META, wp_json_encode($pod['variants']['']));
+                }
+            }
+
+            // The variations already there, by key: the stored key, else the
+            // key of their attributes (variations made before the key
+            // existed). A product that is no longer variable, or a duplicate
+            // key, loses them.
+            $kept_variations = [];
+            foreach ($old_variation_ids as $old_variation_id) {
+                $old_variation = wc_get_product($old_variation_id);
+                if (!$old_variation) {
+                    continue;
+                }
+                $old_key = (string) get_post_meta($old_variation_id, self::VARIANT_KEY_META, true);
+                if ($old_key === '') {
+                    $old_key = self::variation_key((array) $old_variation->get_attributes());
+                }
+                if ($is_variable && !isset($kept_variations[$old_key])) {
+                    $kept_variations[$old_key] = $old_variation;
+                } else {
+                    $old_variation->delete(true);
+                }
+            }
+
+            // Variable products: one variation per value combination, priced
+            // base + the sum of the combination's deltas. A variation that
+            // already exists is updated in place (same id); the owner's
+            // status for it is kept.
+            $variations_out = [];
+            // Images per option (usually per color): each entry resolved once.
+            $variation_images = [];
+            foreach (self::variation_images_from_params($params['variation_images'] ?? null) as $entry) {
+                $image_id = $entry['image_id'];
+                if ($image_id === null && $entry['image_url'] !== null) {
+                    $image_id = $this->product_image_id_from_url($entry['image_url'], $params['name']);
+                    if (!$image_id || is_wp_error($image_id)) {
+                        $image_errors[] = [
+                            'options' => $entry['options'],
+                            'error' => is_wp_error($image_id) ? $image_id->get_error_message() : 'The image could not be downloaded',
+                        ];
+                        $image_id = null;
+                    }
+                }
+                if ($image_id) {
+                    $variation_images[] = ['options' => $entry['options'], 'image_id' => (int) $image_id];
+                }
+            }
+            if ($is_variable) {
+                $combos = $this->build_option_combinations($options);
+                // A printed product sells only what the print partner makes:
+                // not every color comes in every size, and checkout refuses a
+                // combination it cannot print. Those are not offered (one an
+                // earlier call made goes with the combinations no longer
+                // declared). When no combination maps at all (names that do
+                // not match), every one stays, as before.
+                $printable = null;
+                if ($pod !== null && !empty($pod['variants'])) {
+                    foreach ($combos as $combo) {
+                        $key = self::variation_key(array_column($combo, 'value', 'attr'));
+                        if (isset($pod['variants'][$key])) {
+                            $printable[$key] = true;
+                        }
+                    }
+                }
+                foreach ($combos as $combo) {
+                    $attr_map = [];
+                    $delta = 0.0;
+                    foreach ($combo as $part) {
+                        $attr_map[$part['attr']] = $part['value'];
+                        $delta += $part['delta'];
+                    }
+                    $key = self::variation_key($attr_map);
+                    if ($printable !== null && !isset($printable[$key])) {
+                        continue;
+                    }
+                    $variation = $kept_variations[$key] ?? null;
+                    unset($kept_variations[$key]);
+                    $is_new_variation = $variation === null;
+                    if ($is_new_variation) {
+                        $variation = new \WC_Product_Variation();
+                        $variation->set_parent_id($product_id);
+                    }
+                    $variation->set_attributes($attr_map);
+                    if ($base_price !== null) {
+                        $variation->set_regular_price((string) ($base_price + $delta));
+                    }
+                    if (!empty($params['virtual'])) {
+                        $variation->set_virtual(true);
+                    }
+                    if ($is_new_variation) {
+                        $variation->set_status('publish');
+                    }
+                    // The first given image whose options this variation has;
+                    // an image already set stays when none is given for it.
+                    $variation_image = self::variation_image_for($attr_map, $variation_images);
+                    if ($variation_image !== null) {
+                        $variation->set_image_id($variation_image);
+                    }
+                    $variation_id = WebMaven_Content_Gate::save(function () use ($variation) {
+                        return $variation->save();
+                    });
+                    update_post_meta($variation_id, self::VARIANT_KEY_META, $key);
+                    $variant_pod = $pod['variants'][$key] ?? null;
+                    if ($variant_pod !== null) {
+                        update_post_meta($variation_id, self::POD_META, wp_json_encode($variant_pod));
+                    } elseif ($pod !== null || (string) get_post_meta($variation_id, self::POD_META, true) !== '') {
+                        update_post_meta($variation_id, self::POD_META, '');
+                    }
+                    $variations_out[] = [
+                        'id' => $variation_id,
+                        'key' => $key,
+                        'printful_variant_id' => $variant_pod['printful_variant_id'] ?? null,
+                        'image_id' => method_exists($variation, 'get_image_id') ? ((int) $variation->get_image_id() ?: null) : null,
+                    ];
+                }
+                // Combinations no longer declared.
+                foreach ($kept_variations as $gone) {
+                    $gone->delete(true);
+                }
+                if (method_exists('WC_Product_Variable', 'sync')) {
+                    \WC_Product_Variable::sync($product_id);
+                }
+            }
+
+            // WooCommerce has ONE currency for the whole store, and a price
+            // string never changes it (2026-09-30). Before, the first product
+            // of a store adopted the symbol it was written with, and "$"
+            // turned a euro store into a dollar store (every "CA$" or "A$"
+            // too). The store currency comes only from the business's Store
+            // currency (capabilities/store-currency.php); a price naming
+            // another currency is reported, and its number kept as sent.
+            $store_currency = strtoupper(trim((string) get_option('woocommerce_currency', '')));
+            // Reported in the answer (currency_mismatch), never changed here.
+            $currency_mismatch = $price_currency !== null && $store_currency !== $price_currency;
+
+            // Re-read so slug/price reflect what was persisted (incl. variations)
+            $product = wc_get_product($product_id) ?: $product;
+            $add_to_cart_url = $product->is_type('variable')
+                ? get_permalink($product_id)
+                : add_query_arg('add-to-cart', $product_id, get_permalink($product_id));
+
+            $out = [
+                'success' => true,
+                'id' => $product_id,
+                'created' => !$existing_id,
+                'adopted' => $adopted,
+                'status' => $product->get_status(),
+                'name' => $product->get_name(),
+                'slug' => $product->get_slug(),
+                'permalink' => get_permalink($product_id),
+                'price' => $product->get_price(),
+                'add_to_cart_url' => esc_url_raw($add_to_cart_url),
+                'variable' => $product->is_type('variable'),
+                'shortcode' => '[product id="' . $product_id . '"]',
+                'store_currency' => $store_currency !== '' ? $store_currency : null,
+                'price_currency' => $price_currency,
+                'currency_mismatch' => $currency_mismatch,
+                'variations' => $variations_out,
+                // The photo: whether this call set it, the product's image
+                // now, and why a photo the call named was not set.
+                'image_set' => $image_set,
+                'image_id' => ((int) $product->get_image_id()) ?: null,
+                'image_error' => $image_named && !$image_set ? ($image_error ?? 'The image could not be set') : null,
+                // Each image the call named that could not be added: the
+                // gallery's by their place in images, the options' by option.
+                'image_errors' => $image_errors,
+            ];
+            // Only in the connected-site mode, so the legacy shape stays.
+            if ($protect) {
+                $out['saved_as_draft'] = $left_alone !== null;
+                if ($left_alone !== null) {
+                    $out['left_alone'] = $left_alone;
+                }
+            }
+            return $out;
+        } catch (Exception $e) {
+            return [
+                'success' => false,
+                'error' => 'Failed to create product: ' . $e->getMessage()
+            ];
+        }
+    }
+
+    /** Post meta that marks a product woocommerce_create_product created. */
+    const PRODUCT_KEY_META = '_webmaven_product_key';
+
+    /** Post meta on a sideloaded image: the URL it was downloaded from. */
+    const SOURCE_URL_META = '_webmaven_source_url';
+
+    /** Post meta on a variation: its stable key (attribute slug = value slug, sorted). */
+    const VARIANT_KEY_META = '_webmaven_variant_key';
+
+    /** Post meta: a variation's (or a simple product's) print-on-demand data, JSON. */
+    const POD_META = '_webmaven_pod';
+
+    /** Post meta on a product: its print-on-demand catalog product and technique, JSON. */
+    const POD_PRODUCT_META = '_webmaven_pod_product';
+
+    /** Post meta on a product: '1' while it is a sample listing of an own product. */
+    const SAMPLE_META = '_webmaven_sample_product';
+
+    /** Post meta on a product: its design key, the product's slug in the site plan. */
+    const DESIGN_KEY_META = '_webmaven_product_slug';
+
+    /**
+     * A new design (media_only): the product's photo, its variations' photos
+     * and its print data change, and nothing else. Its name, prices,
+     * descriptions, status, categories, card text and menu order stay as the
+     * owner keeps them, whatever the call carries. The product is the one
+     * product_id names, else the one with the design key slug; a new design
+     * never creates one. The photo comes as image_id (an attachment of this
+     * site), else image_url or images[0]; variation_images and pod as for an
+     * upsert. The answer has the upsert's shape, with media_only: true.
+     */
+    private function product_media_only($params) {
+        if (!function_exists('wc_get_product')) {
+            return ['success' => false, 'error' => 'WooCommerce is not active'];
+        }
+        $design_key = self::design_key_from_params($params);
+        $id = isset($params['product_id']) && is_numeric($params['product_id']) ? (int) $params['product_id'] : 0;
+        if ($id <= 0 && $design_key !== '') {
+            $id = $this->product_id_by_design_key($design_key);
+        }
+        $product = $id > 0 ? wc_get_product($id) : null;
+        if (!$product || $product->is_type('variation')) {
+            return ['success' => false, 'error' => 'No product to give the new design to (product_id or slug)'];
+        }
+        try {
+            // The photo.
+            $image_named = false;
+            $image_set = false;
+            $image_error = null;
+            $named_id = isset($params['image_id']) && is_numeric($params['image_id']) ? (int) $params['image_id'] : 0;
+            if ($named_id > 0) {
+                $image_named = true;
+                if (function_exists('wp_attachment_is_image') && wp_attachment_is_image($named_id)) {
+                    $product->set_image_id($named_id);
+                    $image_set = true;
+                } else {
+                    $image_error = "Attachment {$named_id} is not an image in this site's media library";
+                }
+            }
+            $first = $params['image_url'] ?? (is_array($params['images'] ?? null) ? reset($params['images']) : null);
+            $url = is_array($first) ? ($first['src'] ?? $first['url'] ?? '') : $first;
+            $url = is_string($url) ? esc_url_raw($url) : '';
+            if (!$image_set && $url !== '') {
+                $image_named = true;
+                $image_id = $this->product_image_id_from_url($url, $product->get_name());
+                if ($image_id && !is_wp_error($image_id)) {
+                    $product->set_image_id($image_id);
+                    $image_set = true;
+                    $image_error = null;
+                } else {
+                    $image_error = is_wp_error($image_id) ? $image_id->get_error_message() : 'The image could not be downloaded';
+                }
+            }
+            if ($image_set) {
+                // Pictures only: the product's stored text stays as it is.
+                WebMaven_Content_Gate::save(function () use ($product) {
+                    return $product->save();
+                });
+            }
+            if ($design_key !== '') {
+                update_post_meta($id, self::DESIGN_KEY_META, $design_key);
+            }
+
+            // The print data.
+            $variable = $product->is_type('variable');
+            $pod = self::pod_from_params($params['pod'] ?? null);
+            if ($pod !== null) {
+                update_post_meta($id, self::POD_PRODUCT_META, wp_json_encode([
+                    'printful_product_id' => $pod['printful_product_id'],
+                    'technique' => $pod['technique'],
+                ]));
+                if (!$variable && isset($pod['variants'][''])) {
+                    update_post_meta($id, self::POD_META, wp_json_encode($pod['variants']['']));
+                }
+            }
+
+            // Each variation: its photo, and its print data, matched by its key.
+            $variation_images = [];
+            foreach (self::variation_images_from_params($params['variation_images'] ?? null) as $entry) {
+                $image_id = $entry['image_id'];
+                if ($image_id === null && $entry['image_url'] !== null) {
+                    $image_id = $this->product_image_id_from_url($entry['image_url'], $product->get_name());
+                    $image_id = $image_id && !is_wp_error($image_id) ? (int) $image_id : null;
+                }
+                if ($image_id) {
+                    $variation_images[] = ['options' => $entry['options'], 'image_id' => (int) $image_id];
+                }
+            }
+            $variations_out = [];
+            foreach ($variable ? (array) $product->get_children() : [] as $variation_id) {
+                $variation = wc_get_product($variation_id);
+                if (!$variation) {
+                    continue;
+                }
+                $attributes = (array) $variation->get_attributes();
+                $key = (string) get_post_meta($variation_id, self::VARIANT_KEY_META, true);
+                if ($key === '') {
+                    $key = self::variation_key($attributes);
+                }
+                $image = self::variation_image_for($attributes, $variation_images);
+                if ($image !== null && (int) $variation->get_image_id() !== $image) {
+                    $variation->set_image_id($image);
+                    WebMaven_Content_Gate::save(function () use ($variation) {
+                        return $variation->save();
+                    });
+                }
+                $variant_pod = $pod['variants'][$key] ?? null;
+                if ($variant_pod !== null) {
+                    update_post_meta($variation_id, self::POD_META, wp_json_encode($variant_pod));
+                }
+                $variations_out[] = [
+                    'id' => (int) $variation_id,
+                    'key' => $key,
+                    'printful_variant_id' => $variant_pod['printful_variant_id'] ?? null,
+                    'image_id' => ((int) $variation->get_image_id()) ?: null,
+                ];
+            }
+            if (function_exists('wc_delete_product_transients')) {
+                wc_delete_product_transients($id);
+            }
+            $product = wc_get_product($id) ?: $product;
+            return [
+                'success' => true,
+                'id' => $id,
+                'created' => false,
+                'adopted' => false,
+                'media_only' => true,
+                'name' => $product->get_name(),
+                'slug' => $product->get_slug(),
+                'permalink' => get_permalink($id),
+                'price' => $product->get_price(),
+                'variable' => $product->is_type('variable'),
+                'variations' => $variations_out,
+                'image_set' => $image_set,
+                'image_id' => ((int) $product->get_image_id()) ?: null,
+                'image_error' => $image_named && !$image_set ? ($image_error ?? 'The image could not be set') : null,
+            ];
+        } catch (Exception $e) {
+            return ['success' => false, 'error' => 'Failed to apply the new design: ' . $e->getMessage()];
+        }
+    }
+
+    /** The design key a call names (slug), as stored: a slug ("ceramic-mug"), or ''. */
+    public static function design_key_from_params($params): string {
+        $slug = is_array($params) && is_string($params['slug'] ?? null) ? sanitize_title($params['slug']) : '';
+        return strlen($slug) <= 200 ? $slug : '';
+    }
+
+    /** The oldest product (not trashed) with this design key, or 0. */
+    private function product_id_by_design_key(string $design_key) {
+        $ids = get_posts([
+            'post_type' => 'product',
+            'post_status' => 'any',
+            'numberposts' => 1,
+            'fields' => 'ids',
+            'orderby' => 'ID',
+            'order' => 'ASC',
+            'meta_key' => self::DESIGN_KEY_META, // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_key -- finds the one post WPMaven made for this design key, through the meta_key index of postmeta; one id
+            'meta_value' => $design_key, // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_value -- finds the one post WPMaven made for this design key, through the meta_key index of postmeta; one id
+        ]);
+        return empty($ids) ? 0 : (int) $ids[0];
+    }
+
+    /**
+     * Normalized `variation_images` params: [{options: {attribute slug: value
+     * slug}, image_id: int|null, image_url: string|null}]. Entries without
+     * options, or without a positive id or an http(s) url, are dropped.
+     * Pure function, tested on its own.
+     */
+    public static function variation_images_from_params($images): array {
+        $out = [];
+        foreach ((array) $images as $entry) {
+            if (!is_array($entry)) {
+                continue;
+            }
+            $options = [];
+            foreach ((array) ($entry['options'] ?? []) as $attribute => $value) {
+                $attribute = sanitize_title(preg_replace('/^(attribute_)?(pa_)?/', '', (string) $attribute));
+                $value = sanitize_title((string) $value);
+                if ($attribute !== '' && $value !== '') {
+                    $options[$attribute] = $value;
+                }
+            }
+            $image_id = is_numeric($entry['image_id'] ?? null) && (int) $entry['image_id'] > 0 ? (int) $entry['image_id'] : null;
+            $url = is_string($entry['image_url'] ?? null) ? trim($entry['image_url']) : '';
+            $image_url = preg_match('#^https?://#i', $url) ? esc_url_raw($url) : null;
+            if (empty($options) || ($image_id === null && !$image_url)) {
+                continue;
+            }
+            $out[] = ['options' => $options, 'image_id' => $image_id, 'image_url' => $image_url ?: null];
+        }
+        return $out;
+    }
+
+    /**
+     * The image of the first entry whose every option the variation has
+     * (attribute and value compared as slugs, so "Color: Navy Blue" matches
+     * pa_color = navy-blue), or null.
+     * Pure function, tested on its own.
+     */
+    public static function variation_image_for(array $attributes, array $images): ?int {
+        $have = [];
+        foreach ($attributes as $attribute => $value) {
+            $have[sanitize_title(preg_replace('/^(attribute_)?(pa_)?/', '', (string) $attribute))] = sanitize_title((string) $value);
+        }
+        foreach ($images as $entry) {
+            $match = true;
+            foreach ($entry['options'] as $attribute => $value) {
+                if (($have[$attribute] ?? null) !== $value) {
+                    $match = false;
+                    break;
+                }
+            }
+            if ($match && !empty($entry['image_id'])) {
+                return (int) $entry['image_id'];
+            }
+        }
+        return null;
+    }
+
+    /**
+     * The stable key of a variation from its attributes ({slug|attribute_slug:
+     * value}): "color=black|size=m", attribute and value slugs, sorted. The same
+     * combination always has the same key, whatever the attribute order.
+     * Pure function, tested on its own.
+     */
+    public static function variation_key(array $attributes): string {
+        $parts = [];
+        foreach ($attributes as $attribute => $value) {
+            $attribute = sanitize_title(preg_replace('/^attribute_/', '', (string) $attribute));
+            if ($attribute === '') {
+                continue;
+            }
+            $parts[] = $attribute . '=' . sanitize_title((string) $value);
+        }
+        sort($parts);
+        return implode('|', $parts);
+    }
+
+    /**
+     * Normalized print-on-demand params, or null when absent or unusable:
+     * {printful_product_id, technique, variants: {variation key: {
+     * printful_variant_id, files, artwork_hash}}}. A variant without options
+     * is keyed '' (a simple product). Every value is sanitized: ids must be
+     * positive integers (a negative one is refused, never made positive), placements keys, urls http(s) only, positions numbers.
+     * Pure function, tested on its own.
+     */
+    public static function pod_from_params($pod): ?array {
+        if (!is_array($pod)) {
+            return null;
+        }
+        $product_id = is_numeric($pod['printful_product_id'] ?? null) ? (int) $pod['printful_product_id'] : 0;
+        if ($product_id <= 0) {
+            return null;
+        }
+        $variants = [];
+        foreach ((array) ($pod['variants'] ?? []) as $variant) {
+            if (!is_array($variant)) {
+                continue;
+            }
+            $variant_id = is_numeric($variant['printful_variant_id'] ?? null) ? (int) $variant['printful_variant_id'] : 0;
+            if ($variant_id <= 0) {
+                continue;
+            }
+            $files = [];
+            foreach ((array) ($variant['files'] ?? []) as $file) {
+                $url = is_array($file) ? trim((string) ($file['url'] ?? '')) : '';
+                if (!preg_match('#^https?://#i', $url)) {
+                    continue;
+                }
+                $position = [];
+                foreach ((array) ($file['position'] ?? []) as $pk => $pv) {
+                    if (is_numeric($pv)) {
+                        $position[sanitize_key((string) $pk)] = $pv + 0;
+                    }
+                }
+                $entry = [
+                    'placement' => sanitize_key((string) ($file['placement'] ?? 'default')),
+                    'url' => esc_url_raw($url),
+                    'position' => $position,
+                ];
+                // The print partner's file library id: orders name the file by
+                // it, since the hosted URL may expire. Positive integers only.
+                $file_id = is_numeric($file['id'] ?? null) ? (int) $file['id'] : 0;
+                if ($file_id > 0) {
+                    $entry['id'] = $file_id;
+                }
+                $files[] = $entry;
+            }
+            $variants[self::variation_key((array) ($variant['options'] ?? []))] = [
+                'printful_variant_id' => $variant_id,
+                'files' => $files,
+                'artwork_hash' => sanitize_text_field((string) ($variant['artwork_hash'] ?? '')),
+            ];
+        }
+        return [
+            'printful_product_id' => $product_id,
+            'technique' => sanitize_key((string) ($pod['technique'] ?? '')),
+            'variants' => $variants,
+        ];
+    }
+
+    /**
+     * The upsert key of a product name: trimmed, inner whitespace collapsed,
+     * lowercased. '' when the name has nothing usable.
+     * Pure function, tested on its own.
+     */
+    public static function product_upsert_key($name) {
+        $name = preg_replace('/\s+/u', ' ', trim((string) $name));
+        if (!is_string($name) || $name === '') {
+            return '';
+        }
+        return function_exists('mb_strtolower') ? mb_strtolower($name, 'UTF-8') : strtolower($name);
+    }
+
+    /**
+     * The product a woocommerce_create_product call should update instead of
+     * creating one: the product with the given SKU, else the product this
+     * action created earlier under the same name. 0 when there is none.
+     */
+    private function find_upsert_product_id($params) {
+        $sku = isset($params['sku']) ? trim((string) $params['sku']) : '';
+        if ($sku !== '') {
+            $id = function_exists('wc_get_product_id_by_sku') ? (int) wc_get_product_id_by_sku($sku) : 0;
+            // A variation can own the SKU too; only a product is upserted.
+            return ($id && get_post_type($id) === 'product') ? $id : 0;
+        }
+        $design_key = self::design_key_from_params($params);
+        if ($design_key !== '') {
+            $id = $this->product_id_by_design_key($design_key);
+            if ($id > 0) {
+                return $id;
+            }
+        }
+        $key = self::product_upsert_key($params['name'] ?? '');
+        if ($key === '') {
+            return 0;
+        }
+        $ids = get_posts([
+            'post_type' => 'product',
+            'post_status' => 'any', // not trashed
+            'numberposts' => 1,
+            'fields' => 'ids',
+            'orderby' => 'ID',
+            'order' => 'ASC',
+            'meta_key' => self::PRODUCT_KEY_META, // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_key -- finds the one product WPMaven made for this key, through the meta_key index of postmeta; one id
+            'meta_value' => $key, // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_value -- finds the one product WPMaven made for this key, through the meta_key index of postmeta; one id
+        ]);
+        return empty($ids) ? 0 : (int) $ids[0];
+    }
+
+    /**
+     * An unmarked product this action may adopt: products made before the
+     * _webmaven_product_key marker existed would otherwise be duplicated on
+     * their first re-apply. The one non-trashed product WITHOUT the marker
+     * whose name is exactly $name (both trimmed, case and accents included:
+     * the database's title match ignores both, so it is re-checked here).
+     * 0 when there is none, or more than one (ambiguous: never guessed).
+     */
+    private function find_adoptable_product_id($name) {
+        $matches = $this->unmarked_products_named($name);
+        return count($matches) === 1 ? $matches[0] : 0;
+    }
+
+    /**
+     * The owner's product with this name: any unmarked, non-trashed product
+     * titled exactly $name (the lowest id), or 0. Used by the connected-site
+     * mode, which leaves it alone whether there is one or several.
+     */
+    private function find_owner_product_id($name) {
+        $matches = $this->unmarked_products_named($name);
+        return $matches[0] ?? 0;
+    }
+
+    /** The unmarked, non-trashed products titled exactly $name (trimmed, same case), lowest id first. */
+    private function unmarked_products_named($name): array {
+        $name = trim((string) $name);
+        if ($name === '') {
+            return [];
+        }
+        $ids = get_posts([
+            'post_type' => 'product',
+            'post_status' => 'any', // not trashed
+            'title' => $name,
+            'numberposts' => -1,
+            'fields' => 'ids',
+            'orderby' => 'ID',
+            'order' => 'ASC',
+        ]);
+        $matches = [];
+        foreach ((array) $ids as $id) {
+            $id = (int) $id;
+            if ((string) get_post_meta($id, self::PRODUCT_KEY_META, true) !== '') {
+                continue; // made by this action for another name, not adoptable
+            }
+            if (trim((string) get_post_field('post_title', $id, 'raw')) === $name) {
+                $matches[] = $id;
+            }
+        }
+        return $matches;
+    }
+
+    /**
+     * Attachment id for a product image URL: the attachment an earlier call
+     * already sideloaded from the same URL, else a fresh sideload (marked with
+     * its source URL). A retried or re-applied product must not pile up
+     * copies of its image in the media library. Returns an id or a WP_Error.
+     */
+    private function product_image_id_from_url($image_url, $title) {
+        $existing = get_posts([
+            'post_type' => 'attachment',
+            'post_status' => 'inherit',
+            'numberposts' => 1,
+            'fields' => 'ids',
+            'meta_key' => self::SOURCE_URL_META, // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_key -- finds the picture WPMaven already copied from this address, through the meta_key index of postmeta; one id
+            'meta_value' => $image_url, // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_value -- finds the picture WPMaven already copied from this address, through the meta_key index of postmeta; one id
+        ]);
+        if (!empty($existing)) {
+            return (int) $existing[0];
+        }
+        $image_id = $this->upload_image_from_url($image_url, $title);
+        if ($image_id && !is_wp_error($image_id)) {
+            update_post_meta($image_id, self::SOURCE_URL_META, $image_url);
+        }
+        return $image_id;
+    }
+
+    /**
+     * Parse a display-string price like "$28", "€2,400" or "2.400,50" into
+     * ['amount' => float|null, 'currency' => 'USD'|'EUR'|'GBP'|null].
+     *
+     * - A range or a list ("$28–$40", "€45 - €60", "from $28/month") prices
+     *   at its FIRST number. Every digit used to be glued together, so
+     *   "$28–$40" became 2840.
+     * - The decimal separator is decided per number, never assumed:
+     *   both "." and "," present: the last one is the decimal separator
+     *     ("1,234.56" and "1.234,56" are both 1234.56);
+     *   one kind, more than once: thousands ("1.234.567");
+     *   one kind, once, followed by exactly 3 digits: thousands
+     *     ("€2.400" is 2400, "$1.200" is 1200, "€12.000" is 12000), unless
+     *     the whole part is 0 ("0.500" is 0.5);
+     *   otherwise decimal ("24.99", "€1,5" is 1.5).
+     * - A space (also no-break or thin) before a group of exactly 3 digits
+     *   groups thousands ("1 200 €" is 1200).
+     * Pure function, tested without WordPress.
+     */
+    public static function parse_display_price($raw) {
+        $raw = (string) $raw;
+        $currency = null;
+        if (strpos($raw, '€') !== false) {
+            $currency = 'EUR';
+        } elseif (strpos($raw, '£') !== false) {
+            $currency = 'GBP';
+        } elseif (strpos($raw, '$') !== false) {
+            $currency = 'USD';
+        }
+        // No-break, narrow no-break and thin spaces group thousands too.
+        $text = str_replace(["\xC2\xA0", "\xE2\x80\xAF", "\xE2\x80\x89"], ' ', $raw);
+        // The first number only: digit groups joined by "." or "," (followed
+        // by digits), or by a space before exactly 3 digits.
+        if (!preg_match('/\d+(?:[.,]\d+| \d{3}(?!\d))*/', $text, $match)) {
+            return ['amount' => null, 'currency' => $currency];
+        }
+        $num = str_replace(' ', '', $match[0]);
+
+        $last_dot = strrpos($num, '.');
+        $last_comma = strrpos($num, ',');
+        $decimal = null;
+        if ($last_dot !== false && $last_comma !== false) {
+            $decimal = $last_dot > $last_comma ? '.' : ',';
+        } elseif ($last_dot !== false || $last_comma !== false) {
+            $separator = $last_dot !== false ? '.' : ',';
+            $parts = explode($separator, $num);
+            $is_thousands = count($parts) > 2
+                || (strlen($parts[1]) === 3 && ltrim($parts[0], '0') !== '');
+            $decimal = $is_thousands ? null : $separator;
+        }
+
+        if ($decimal === null) {
+            $num = str_replace(['.', ','], '', $num);
+        } else {
+            $num = str_replace($decimal === '.' ? ',' : '.', '', $num);
+            $num = str_replace($decimal, '.', $num);
+        }
+        return ['amount' => is_numeric($num) ? (float) $num : null, 'currency' => $currency];
+    }
+
+    /**
+     * Cartesian product of the declared option sets. Each combination is a
+     * list of ['attr' => slug, 'value' => name, 'delta' => float] parts.
+     */
+    private function build_option_combinations($options) {
+        $combos = [[]];
+        foreach ($options as $option) {
+            $next = [];
+            foreach ($combos as $combo) {
+                foreach ((array) ($option['values'] ?? []) as $value) {
+                    $with_value = $combo;
+                    $with_value[] = [
+                        'attr' => sanitize_title($option['attribute'] ?? 'option'),
+                        'value' => sanitize_text_field(is_array($value) ? ($value['name'] ?? '') : $value),
+                        'delta' => is_array($value) ? (float) ($value['delta'] ?? 0) : 0.0,
+                    ];
+                    $next[] = $with_value;
+                }
+            }
+            $combos = $next;
+        }
+        return $combos;
+    }
+
+    /**
+     * List WooCommerce products
+     */
+    /**
+     * Create a form using WPForms or Contact Form 7 (whichever is active)
+     * Returns the form ID and shortcode so content generation can embed it.
+     *
+     * @param array $params {
+     *   type: 'contact'|'quote'|'booking'|'feedback'|'newsletter' (default: contact)
+     *   title: string (optional, auto-generated from type if missing)
+     *   fields: array of {label, type, required} (optional, defaults per type)
+     * }
+     */
+    /**
+     * Remove the sample content a fresh WordPress ships with, after a build:
+     * the "Hello world!" post, the "Sample Page", and the draft "Privacy
+     * Policy" once the build's own privacy page replaced it (WordPress's
+     * privacy setting points elsewhere). Recognised in the site's language
+     * (WebMaven_Default_Content), so a French site loses "Bonjour tout le
+     * monde !" too. Idempotent and fault-tolerant: anything already gone is
+     * skipped, per-item failures are logged, nothing is ever fatal.
+     *
+     * Only a default WordPress left exactly as it wrote it goes: its title,
+     * its words and its date as the install made them, the post without a
+     * comment but WordPress's sample one (WebMaven_Default_Content::
+     * removable_kind). It goes to the trash, where the owner can bring it
+     * back, and only where WPMaven's account may delete it (delete_post). A
+     * page or post the owner rewrote at the same address stays and is named
+     * in left_alone. protect_existing is read for older callers: every site
+     * is treated the same way.
+     *
+     * Answer: { success, deleted: [slug], defaults: [{ kind, id, action:
+     * 'trashed' }], left_alone }.
+     */
+    public function webhook_cleanup_default_content($params) {
+        $deleted = array();
+        $defaults = array();
+        $left_alone = array();
+        if (!class_exists('WebMaven_Default_Content')) {
+            return array('success' => true, 'deleted' => $deleted, 'defaults' => $defaults, 'left_alone' => $left_alone);
+        }
+        $privacy_id = (int) get_option('wp_page_for_privacy_policy', 0);
+        foreach (WebMaven_Default_Content::default_posts() as $post) {
+            try {
+                $kind = WebMaven_Default_Content::removable_kind($post);
+                if ($kind === null) {
+                    // At a default address but the owner's now (edited since).
+                    if (WebMaven_Default_Content::kind_by_address($post) !== null
+                        && WebMaven_Default_Content::default_kind($post) !== WebMaven_Default_Content::PRIVACY_DRAFT) {
+                        $left_alone[] = array('id' => (int) $post->ID, 'slug' => (string) ($post->post_name ?? ''), 'title' => (string) ($post->post_title ?? ''));
+                    }
+                    continue;
+                }
+                // Still the page WordPress's privacy setting names: it goes
+                // only once the build's own privacy page replaced it.
+                if ($kind === WebMaven_Default_Content::PRIVACY_DRAFT && (int) $post->ID === $privacy_id) {
+                    continue;
+                }
+                $slug = (string) ($post->post_name ?? '');
+                $sample_id = (int) $post->ID;
+                // Without WordPress's trash it would be deleted for good: it stays.
+                if (!current_user_can('delete_post', $sample_id) || !WebMaven_WordPress_Commands::trash_is_on()) {
+                    $left_alone[] = array('id' => $sample_id, 'slug' => $slug, 'title' => (string) ($post->post_title ?? ''));
+                    continue;
+                }
+                // To the trash WordPress saves the post again: its content stays as stored.
+                $done = WebMaven_Content_Gate::save(function () use ($sample_id) { return wp_trash_post($sample_id); });
+                if ($done) {
+                    $deleted[] = $slug;
+                    $defaults[] = array('kind' => $kind, 'id' => $sample_id, 'action' => 'trashed');
+                }
+            } catch (\Throwable $e) {
+                WebMaven_Log::write('sample content #' . (int) ($post->ID ?? 0) . ' could not be removed: ' . $e->getMessage());
+            }
+        }
+        return array('success' => true, 'deleted' => $deleted, 'defaults' => $defaults, 'left_alone' => $left_alone);
+    }
+
+    /**
+     * Set the site branding from already-uploaded media: custom_logo
+     * (a per-theme theme_mod — call AFTER the target theme is active) and/or
+     * site_icon (theme-independent option, drives the favicon). Each param is an
+     * attachment id; missing/invalid ones are skipped. Idempotent, never fatal.
+     */
+    public function webhook_set_site_identity($params) {
+        // The logo and the icon are the site's look (the Customizer's site identity).
+        WebMaven_Remote_Caps::check('edit_theme_options', 'change the site\'s logo or icon');
+        $result = array('custom_logo_set' => false, 'site_icon_set' => false);
+
+        $logo_id = isset($params['custom_logo']) ? intval($params['custom_logo']) : 0;
+        if ($logo_id > 0 && get_post_type($logo_id) === 'attachment') {
+            set_theme_mod('custom_logo', $logo_id);
+            $result['custom_logo_set'] = true;
+        }
+
+        $icon_id = isset($params['site_icon']) ? intval($params['site_icon']) : 0;
+        if ($icon_id > 0 && get_post_type($icon_id) === 'attachment') {
+            update_option('site_icon', $icon_id);
+            $result['site_icon_set'] = true;
+        }
+
+        return array_merge(array('success' => true), $result);
+    }
+
+    /**
+     * Create/refresh the REAL WooCommerce coupon behind a showcased promo
+     * code (upsert by code): percent or fixed_cart, one use per customer,
+     * no expiry. The generated site renders the code through the wm_var
+     * variables, so what visitors see is exactly what the cart accepts.
+     *
+     * The code is normalized by coupon_code_from() (hyphens and underscores
+     * kept, so WELCOME-10 stays WELCOME-10) and the result's `code` is the
+     * code that exists in WooCommerce, for the caller to display verbatim.
+     *
+     * @param array $params { code: string, kind: 'percent'|'fixed', amount: int }
+     */
+    public function webhook_create_coupon($params) {
+        if (!class_exists('WooCommerce')) {
+            return array('success' => false, 'error' => 'WooCommerce is not active');
+        }
+        $code = self::coupon_code_from($params['code'] ?? '');
+        $amount = absint($params['amount'] ?? 0);
+        if ('' === $code || !$amount) {
+            return array('success' => false, 'error' => 'coupon needs a code and an amount');
+        }
+        $type = ($params['kind'] ?? 'percent') === 'fixed' ? 'fixed_cart' : 'percent';
+        if ($type === 'percent' && $amount > 100) {
+            return array('success' => false, 'code' => 'VALIDATION', 'error' => 'A coupon can take at most 100% off.');
+        }
+        // post_exists() is admin-only (undefined outside wp-admin includes);
+        // Woo's own code->id lookup is the context-safe upsert key.
+        $existing = function_exists('wc_get_coupon_id_by_code') ? (int) wc_get_coupon_id_by_code($code) : 0;
+        if ($existing) {
+            // A coupon the owner made keeps its settings: WPMaven refreshes
+            // only the coupons it made itself (COUPON_MARK). One already set
+            // exactly as this would set it is answered as it is.
+            if (!get_post_meta($existing, self::COUPON_MARK, true)) {
+                if ((string) get_post_meta($existing, 'discount_type', true) === $type && (string) get_post_meta($existing, 'coupon_amount', true) === (string) $amount
+                    && (string) get_post_meta($existing, 'usage_limit_per_user', true) === '1' && (string) get_post_meta($existing, 'individual_use', true) === 'no') {
+                    return array('success' => true, 'id' => $existing, 'code' => $code, 'type' => $type, 'amount' => $amount);
+                }
+                return array('success' => false, 'code' => 'CODE_TAKEN', 'error' => 'The code "' . $code . '" is already used by a coupon of the store, which WPMaven leaves as it is. Choose another code, or change that coupon in WooCommerce.');
+            }
+            WebMaven_Remote_Caps::check('edit_post', 'change the coupon ' . $code, $existing);
+        } else {
+            WebMaven_Remote_Caps::check('publish_shop_coupons', 'add a coupon to the store');
+        }
+        $coupon_id = $existing ? $existing : wp_insert_post(array(
+            'post_title' => $code,
+            'post_status' => 'publish',
+            'post_type' => 'shop_coupon',
+        ));
+        if (is_wp_error($coupon_id) || !$coupon_id) {
+            return array('success' => false, 'error' => 'coupon insert failed');
+        }
+        update_post_meta($coupon_id, self::COUPON_MARK, 1);
+        update_post_meta($coupon_id, 'discount_type', $type);
+        update_post_meta($coupon_id, 'coupon_amount', (string) $amount);
+        update_post_meta($coupon_id, 'usage_limit_per_user', '1');
+        update_post_meta($coupon_id, 'individual_use', 'no');
+        return array('success' => true, 'id' => $coupon_id, 'code' => $code, 'type' => $type, 'amount' => $amount);
+    }
+
+    /**
+     * The coupon code create_coupon stores: text-field sanitized, uppercased,
+     * then only letters, digits, hyphens and underscores kept. WooCommerce
+     * accepts hyphens and underscores in a code; stripping them rewrote
+     * WELCOME-10 as WELCOME10, so the code the site showed was rejected at
+     * checkout. The cart compares codes case-insensitively, so the uppercase
+     * form matches what visitors type. '' when no letter or digit is left.
+     * Pure apart from sanitize_text_field (tests stub it).
+     */
+    /** Post meta on the coupons create_coupon made: the only ones it changes again. */
+    const COUPON_MARK = '_webmaven_coupon';
+
+    public static function coupon_code_from($raw) {
+        $raw = is_scalar($raw) ? (string) $raw : '';
+        $code = (string) preg_replace('/[^A-Z0-9_-]/', '', strtoupper(sanitize_text_field($raw)));
+        // Separators alone are not a code.
+        return preg_match('/[A-Z0-9]/', $code) ? $code : '';
+    }
+
+    /**
+     * A form field as create_form passes it on: its label, placeholder, line
+     * under it and css classes are one line of text each, its type a key,
+     * its choices text, and its id only the number the designed markup posts
+     * it under. A key the field does not name stays absent, for the form
+     * builders' own defaults. null for anything that is not a field.
+     */
+    private static function form_field_from($field) {
+        if (!is_array($field)) {
+            return null;
+        }
+        $out = [];
+        if (array_key_exists('id', $field)) {
+            $id = $field['id'];
+            $out['id'] = (is_int($id) || (is_string($id) && preg_match('/^\d{1,4}$/', $id))) ? (int) $id : null;
+        }
+        foreach (['label', 'placeholder', 'description'] as $key) {
+            if (isset($field[$key]) && is_scalar($field[$key])) {
+                $out[$key] = sanitize_text_field((string) $field[$key]);
+            }
+        }
+        // WPForms' "CSS classes" option: class names only, never CSS code.
+        if (isset($field['css']) && is_scalar($field['css'])) {
+            $out['css'] = implode(' ', array_filter(array_map('sanitize_html_class', preg_split('/\s+/', (string) $field['css']))));
+        }
+        if (isset($field['type']) && is_scalar($field['type'])) {
+            $out['type'] = sanitize_key((string) $field['type']);
+        }
+        if (array_key_exists('required', $field)) {
+            $out['required'] = !empty($field['required']);
+        }
+        foreach (['options', 'choices'] as $key) {
+            if (!empty($field[$key])) {
+                $out[$key] = array_values(array_map(function ($choice) {
+                    return sanitize_text_field((string) $choice);
+                }, array_filter((array) $field[$key], 'is_scalar')));
+            }
+        }
+        return $out;
+    }
+
+    /**
+     * Create a form using WPForms or Contact Form 7 (whichever is active).
+     *
+     * Field source, best first: explicit `fields` (legacy callers), the
+     * designed form's harvested `spec` (the live form must match the markup
+     * the design shipped), a booking form synthesized from the plan's
+     * `services`, the intent preset.
+     *
+     * @param array $params {
+     *   intent: contact|quote|booking|feedback|newsletter|order (default
+     *           contact; legacy alias: type)
+     *   title: string (optional, derived from intent when empty)
+     *   fields: [{label, type, required, placeholder?, options?|choices?, css?}] (optional)
+     *   spec: {fields: [{label?, placeholder?, type?, required?, options?, css?}],
+     *          labels_hidden?, submit_text?, submit_class?, form_class?} (optional)
+     *   services: [string|{name, duration}] for booking synthesis (optional)
+     *   name: string (optional) — registers the form id under option webmaven_form_<name>
+     *   confirmation: string (optional): the designed thank-you line, plain text
+     *   language: string (optional): the site's language as the build names it
+     *           (es, pt-BR, zh-TW); the booking request form's words follow it,
+     *           else the site's locale
+     * }
+     *
+     * Upsert by name: when webmaven_form_<name> already points at a live form of
+     * the active form plugin, that form is rewritten in place (same id, same
+     * shortcode) instead of a second one being created, so re-applying a
+     * site is idempotent. Without a name every call creates a form, as
+     * before. The result carries created: true|false. A spec field's `id`
+     * is the id the designed markup posts it under: the WPForms field keeps
+     * it. An upsert keeps what the owner set in WPForms (fields added in the
+     * builder, the consent box, settings, their own thank-you line); see
+     * WebMaven_Designed_Forms. WPForms answers the form's design hash
+     * (sha256) for the edit engine's drift guard.
+     */
+    public function webhook_create_form($params) {
+        WebMaven_Designed_Forms::check_can_write();
+        // `intent` is the reference name; the legacy `type` alias keeps working
+        $form_type = sanitize_key($params['intent'] ?? $params['type'] ?? 'contact');
+        $title = !empty($params['title']) && is_scalar($params['title']) ? sanitize_text_field((string) $params['title']) : '';
+        if ($title === '') {
+            $title = ucfirst($form_type) . ' Form';
+        }
+        $spec = (isset($params['spec']) && is_array($params['spec'])) ? $params['spec'] : null;
+        $services = (isset($params['services']) && is_array($params['services'])) ? $params['services'] : [];
+        $form_name = sanitize_key($params['name'] ?? '');
+        // A language tag keeps its case (pt-BR), so it is cleaned as text.
+        $language = isset($params['language']) && is_scalar($params['language']) ? sanitize_text_field((string) $params['language']) : '';
+
+        // Default fields per form type
+        $default_fields = [
+            'contact' => [
+                ['label' => 'Name', 'type' => 'text', 'required' => true],
+                ['label' => 'Email', 'type' => 'email', 'required' => true],
+                ['label' => 'Phone', 'type' => 'tel', 'required' => false],
+                ['label' => 'Message', 'type' => 'textarea', 'required' => true],
+            ],
+            'quote' => [
+                ['label' => 'Name', 'type' => 'text', 'required' => true],
+                ['label' => 'Email', 'type' => 'email', 'required' => true],
+                ['label' => 'Phone', 'type' => 'tel', 'required' => true],
+                ['label' => 'Service Needed', 'type' => 'text', 'required' => true],
+                ['label' => 'Budget Range', 'type' => 'text', 'required' => false],
+                ['label' => 'Details', 'type' => 'textarea', 'required' => true],
+            ],
+            'feedback' => [
+                ['label' => 'Name', 'type' => 'text', 'required' => false],
+                ['label' => 'Email', 'type' => 'email', 'required' => false],
+                ['label' => 'Rating', 'type' => 'text', 'required' => true],
+                ['label' => 'Feedback', 'type' => 'textarea', 'required' => true],
+            ],
+            'newsletter' => [
+                ['label' => 'Name', 'type' => 'text', 'required' => false],
+                ['label' => 'Email', 'type' => 'email', 'required' => true],
+            ],
+            'order' => [
+                ['label' => 'Name', 'type' => 'text', 'required' => true],
+                ['label' => 'Email', 'type' => 'email', 'required' => true],
+                ['label' => 'Phone', 'type' => 'tel', 'required' => true],
+                ['label' => 'Your Order', 'type' => 'textarea', 'required' => true],
+                ['label' => 'Pickup Date', 'type' => 'date', 'required' => false],
+            ],
+        ];
+
+        $labels_hidden = false;
+        if (!empty($params['fields']) && is_array($params['fields'])) {
+            // Explicit fields from legacy callers always win
+            $fields = array_values(array_filter(array_map([self::class, 'form_field_from'], $params['fields']), 'is_array'));
+        } elseif ($spec && !empty($spec['fields']) && is_array($spec['fields'])) {
+            // The designed form's harvested spec: labels (falling back to the
+            // placeholder text), placeholders, options and css classes carry
+            // over so the live form renders like the designed one.
+            $fields = [];
+            foreach ($spec['fields'] as $f) {
+                if (!is_array($f)) {
+                    continue;
+                }
+                $fields[] = self::form_field_from([
+                    // The id the designed markup posts this field under.
+                    'id' => (isset($f['id']) && (is_int($f['id']) || (is_string($f['id']) && preg_match('/^\d{1,4}$/', $f['id'])))) ? (int) $f['id'] : null,
+                    'label' => !empty($f['label']) ? $f['label'] : (!empty($f['placeholder']) && is_string($f['placeholder']) ? preg_replace('/\.\.\.$/', '', $f['placeholder']) : ucfirst(is_string($f['type'] ?? null) ? $f['type'] : 'text')),
+                    'type' => $f['type'] ?? 'text',
+                    'required' => !empty($f['required']),
+                    'placeholder' => $f['placeholder'] ?? '',
+                    'options' => array_values(array_filter((array) ($f['options'] ?? []))),
+                    'css' => $f['css'] ?? '',
+                ]);
+            }
+            $labels_hidden = !empty($spec['labels_hidden']);
+        } elseif ($form_type === 'booking') {
+            // The booking request form when the design brings none
+            // (WebMaven_Booking_Request): the service, a preferred date and
+            // time, the visitor's details, in the site's language; never time
+            // slots the owner did not give (2026-11-03).
+            $booking_request = WebMaven_Booking_Request::form($services, $language);
+            $fields = $booking_request['fields'];
+        } else {
+            $fields = $default_fields[$form_type] ?? $default_fields['contact'];
+        }
+
+        // Email campaigns (1.2.28): every form WPMaven makes asks for the yes
+        // a campaign needs, never ticked in advance. Required on a newsletter
+        // form (its whole purpose), optional on the others.
+        if (class_exists('WebMaven_Marketing_Consent') && WebMaven_Marketing_Consent::enabled()
+            && !WebMaven_Marketing_Consent::fields_have_consent($fields)) {
+            $fields[] = WebMaven_Marketing_Consent::form_field($form_type, $language);
+        }
+
+        // Designed-form settings the builder honors (labels, submit button)
+        $builder_options = ['labels_hidden' => $labels_hidden];
+        if ($spec && !empty($spec['submit_text'])) {
+            $builder_options['submit_text'] = $spec['submit_text'];
+        }
+        if (isset($booking_request)) {
+            $builder_options['submit_text'] = $booking_request['submit'];
+        }
+        if ($spec && !empty($spec['submit_class'])) {
+            $builder_options['submit_class'] = $spec['submit_class'];
+        }
+        if ($spec && !empty($spec['form_class'])) {
+            $builder_options['form_class'] = $spec['form_class'];
+        }
+
+        // Upsert: the form this name registered on an earlier apply.
+        $existing_form_id = $form_name ? (int) get_option('webmaven_form_' . $form_name, 0) : 0;
+        // A booking request says the business will confirm, whatever line the
+        // design wrote for its own form (an owner's own line still stays).
+        $builder_options['confirmation'] = isset($booking_request)
+            ? $booking_request['confirmation']
+            : sanitize_text_field((string) ($params['confirmation'] ?? ''));
+
+        // Try WPForms first, then Contact Form 7
+        if (function_exists('wpforms') && class_exists('WPForms_Form_Handler')) {
+            $result = $this->create_wpforms_form($title, $fields, $builder_options, $existing_form_id);
+        } elseif (defined('WPCF7_VERSION')) {
+            $result = $this->create_cf7_form($title, $fields, $existing_form_id);
+        } else {
+            return [
+                'success' => false,
+                'error' => 'No supported form plugin is active. Install WPForms or Contact Form 7.',
+                'provider' => 'none'
+            ];
+        }
+
+        // Register the form id under webmaven_form_<name> so the generated theme's
+        // shortcodes can resolve designed forms by name.
+        if ($form_name && !empty($result['success']) && !empty($result['id'])) {
+            update_option('webmaven_form_' . $form_name, (int) $result['id']);
+        }
+        // What the form is for, so a submission knows whether it is a
+        // newsletter signup (WebMaven_Marketing_Consent).
+        if (!empty($result['success']) && !empty($result['id'])) {
+            update_option('webmaven_form_intent_' . (int) $result['id'], $form_type, false);
+        }
+
+        return $result;
+    }
+
+    /**
+     * Create a WPForms form
+     *
+     * $builder_options (all optional): labels_hidden (hide every field label,
+     * for placeholder-only designed forms), submit_text, submit_class,
+     * form_class (carried from the designed form's spec), confirmation (the
+     * designed thank-you line, plain text).
+     *
+     * $existing_id: a wpforms post to rewrite in place (create_form's upsert
+     * by name, keeping what the owner set: WebMaven_Designed_Forms); ignored
+     * when it is not a live WPForms form. A new form asks WPForms to check
+     * its anti-spam token and honeypot.
+     */
+    public function create_wpforms_form($title, $fields, $builder_options = [], $existing_id = 0) {
+        // WPForms' own settings (its markup and its styling) are the owner's:
+        // a designed form ships its own markup, which WPForms only processes,
+        // so nothing here changes them.
+        $labels_hidden = !empty($builder_options['labels_hidden']);
+        // The design fields at their ids (a designed form's markup posts each
+        // field under the id its spec carries), the consent box apart.
+        [$design, $consent] = WebMaven_Designed_Forms::design_fields((array) $fields, $labels_hidden);
+
+        $existing_id = (int) $existing_id;
+        $existing = null;
+        if ($existing_id > 0 && get_post_type($existing_id) === 'wpforms' && get_post_status($existing_id) !== 'trash') {
+            $existing = json_decode((string) get_post_field('post_content', $existing_id, 'raw'), true);
+            if (!is_array($existing)) {
+                $existing = [];
+            }
+        }
+
+        $submit_text = !empty($builder_options['submit_text']) ? sanitize_text_field($builder_options['submit_text']) : 'Submit';
+        $confirmation = trim((string) ($builder_options['confirmation'] ?? ''));
+
+        if ($existing !== null) {
+            // Upsert: what the owner set in WPForms stays (fields added in the
+            // builder, the consent box, notifications, anti-spam, their own
+            // thank-you line); the design fields and the button follow the design.
+            [$wpforms_fields, $field_id] = WebMaven_Designed_Forms::merge_fields(
+                $design,
+                (array) ($existing['fields'] ?? []),
+                WebMaven_Designed_Forms::design_ids($existing_id, $existing),
+                $consent,
+                (int) ($existing['field_id'] ?? 0)
+            );
+            $settings = is_array($existing['settings'] ?? null) ? $existing['settings'] : [];
+            $settings['form_title'] = $settings['form_title'] ?? $title;
+            if (!empty($builder_options['submit_text']) || !isset($settings['submit_text'])) {
+                $settings['submit_text'] = $submit_text;
+            }
+            if (!isset($settings['notification_enable'])) {
+                $settings['notification_enable'] = '1';
+            }
+        } else {
+            [$wpforms_fields, $field_id] = WebMaven_Designed_Forms::merge_fields($design, [], [], $consent, 0);
+            $settings = [
+                'form_title' => $title,
+                'submit_text' => $submit_text,
+                'notification_enable' => '1',
+                'notifications' => [
+                    1 => [
+                        'email' => '{admin_email}',
+                        'subject' => 'New ' . $title . ' submission',
+                        'sender_name' => get_bloginfo('name'),
+                        'sender_address' => '{admin_email}',
+                        'message' => '{all_fields}',
+                    ],
+                ],
+                // WPForms' own line, in the site's language, until the design
+                // says one (apply_confirmation below).
+                'confirmations' => [
+                    1 => [
+                        'type' => 'message',
+                        'message' => WebMaven_Designed_Forms::default_confirmation_html(),
+                    ],
+                ],
+                // WPForms checks its anti-spam token and honeypot only when
+                // the form asks: the designed markup posts both.
+                'antispam' => '1',
+                'honeypot' => '1',
+            ];
+        }
+        if (!empty($builder_options['submit_class'])) {
+            $settings['submit_class'] = sanitize_text_field($builder_options['submit_class']);
+        }
+        if (!empty($builder_options['form_class'])) {
+            $settings['form_class'] = sanitize_text_field($builder_options['form_class']);
+        }
+        WebMaven_Designed_Forms::apply_confirmation($settings, $existing !== null ? $existing_id : 0, $confirmation);
+        WebMaven_Designed_Forms::apply_reply_to($settings, $wpforms_fields);
+
+        // Each text that could hold markup through WordPress's kses: the
+        // definition is saved past it below (it is JSON, not HTML).
+        $form_data = WebMaven_Designed_Forms::clean_form_data([
+            'field_id' => $field_id,
+            'fields' => $wpforms_fields,
+            'settings' => $settings,
+        ]);
+
+        if ($existing !== null) {
+            // Upsert: same id, so every shortcode already on the site keeps
+            // working. The id inside the config is written in one go (slashed,
+            // see below).
+            $form_data['id'] = (string) $existing_id;
+            // A form's definition is JSON, not HTML: its texts are cleaned as
+            // text above, and HTML kses would break it (WebMaven_Content_Gate).
+            $updated = WebMaven_Content_Gate::save(function () use ($existing_id, $title, $form_data) {
+                return wp_update_post([
+                    'ID' => $existing_id,
+                    'post_title' => $title,
+                    'post_status' => 'publish',
+                    'post_content' => wp_slash(wp_json_encode($form_data)),
+                ], true);
+            });
+            if (is_wp_error($updated) || !$updated) {
+                return [
+                    'success' => false,
+                    'error' => is_wp_error($updated) ? $updated->get_error_message() : 'Form update failed',
+                    'provider' => 'wpforms'
+                ];
+            }
+            WebMaven_Designed_Forms::record($existing_id, array_keys($design), $settings);
+            return [
+                'success' => true,
+                'id' => $existing_id,
+                'created' => false,
+                'shortcode' => '[wpforms id="' . $existing_id . '"]',
+                'provider' => 'wpforms',
+                'field_id' => $field_id,
+                'sha256' => WebMaven_Designed_Forms::design_sha($existing_id, $form_data),
+            ];
+        }
+
+        // wp_insert_post()/wp_update_post() unslash their input, so the JSON
+        // goes in slashed, exactly as WPForms saves it
+        // (wp_slash(wp_json_encode(...))). Unslashed, the backslashes of the
+        // \u escapes wp_json_encode() writes for non-ASCII text were stripped
+        // ("Teléfono" came back as "Telu00e9fono") and an escaped quote in a
+        // label broke the stored JSON, so the form would not load.
+        $form_id = WebMaven_Content_Gate::save(function () use ($title, $form_data) {
+            return wp_insert_post([
+                'post_title' => $title,
+                'post_status' => 'publish',
+                'post_type' => 'wpforms',
+                'post_content' => wp_slash(wp_json_encode($form_data)),
+            ]);
+        });
+
+        if (is_wp_error($form_id)) {
+            return [
+                'success' => false,
+                'error' => $form_id->get_error_message(),
+                'provider' => 'wpforms'
+            ];
+        }
+
+        // WPForms renders the hidden form id (and the container id) from the
+        // id INSIDE the stored config; without this write-back every
+        // submission posts wpforms[id]=0 and fails server-side lookup.
+        $form_data['id'] = (string) $form_id;
+        WebMaven_Content_Gate::save(function () use ($form_id, $form_data) {
+            return wp_update_post([
+                'ID' => $form_id,
+                'post_content' => wp_slash(wp_json_encode($form_data)),
+            ]);
+        });
+        WebMaven_Designed_Forms::record((int) $form_id, array_keys($design), $settings);
+
+        return [
+            'success' => true,
+            'id' => $form_id,
+            'created' => true,
+            'shortcode' => '[wpforms id="' . $form_id . '"]',
+            'provider' => 'wpforms',
+            'field_id' => $field_id,
+            'sha256' => WebMaven_Designed_Forms::design_sha((int) $form_id, $form_data),
+        ];
+    }
+
+    /**
+     * A text for a Contact Form 7 form or its mail: plain text, its "[" and
+     * "]" turned into "(" and ")", so it never opens or closes a Contact
+     * Form 7 tag.
+     */
+    public static function cf7_text(string $text): string {
+        return strtr(sanitize_text_field($text), ['[' => '(', ']' => ')']);
+    }
+
+    /**
+     * Create a Contact Form 7 form, or rewrite $existing_id in place when it
+     * is a live Contact Form 7 form (create_form's upsert by name).
+     */
+    public function create_cf7_form($title, $fields, $existing_id = 0) {
+        $form_parts = [];
+        $mail_parts = [];
+        // Contact Form 7 reads "[" and "]" as the start and end of its tags:
+        // a text from the call never holds one, so it can never add a tag.
+        $title = self::cf7_text((string) $title);
+
+        foreach ($fields as $field) {
+            $field['label'] = self::cf7_text((string) ($field['label'] ?? ''));
+            $tag_name = sanitize_title($field['label'] !== '' ? $field['label'] : 'field');
+            $required = !empty($field['required']) ? '*' : '';
+
+            switch ($field['type'] ?? 'text') {
+                case 'email':
+                    $form_parts[] = '<label>' . esc_html($field['label']) . "\n    [email{$required} {$tag_name}]</label>";
+                    break;
+                case 'textarea':
+                    $form_parts[] = '<label>' . esc_html($field['label']) . "\n    [textarea{$required} {$tag_name}]</label>";
+                    break;
+                case 'tel':
+                    $form_parts[] = '<label>' . esc_html($field['label']) . "\n    [tel{$required} {$tag_name}]</label>";
+                    break;
+                case 'date':
+                    $form_parts[] = '<label>' . esc_html($field['label']) . "\n    [date{$required} {$tag_name}]</label>";
+                    break;
+                case 'select':
+                    // Options from the reference `options` shape (legacy alias:
+                    // choices), quoted for the CF7 tag syntax.
+                    $select_options = array_map(function ($opt) {
+                        return '"' . str_replace('"', '', self::cf7_text(is_scalar($opt) ? (string) $opt : '')) . '"';
+                    }, (array) ($field['options'] ?? $field['choices'] ?? []));
+                    $options_part = $select_options ? ' ' . implode(' ', $select_options) : '';
+                    $form_parts[] = '<label>' . esc_html($field['label']) . "\n    [select{$required} {$tag_name}{$options_part}]</label>";
+                    break;
+                case 'consent':
+                    // The consent box: an acceptance tag (optional unless the
+                    // form is a newsletter), never ticked in advance.
+                    $optional = !empty($field['required']) ? '' : ' optional';
+                    $form_parts[] = '[acceptance wm-marketing-consent' . $optional . '] ' . esc_html($field['label']) . ' [/acceptance]';
+                    $mail_parts[] = 'Email updates: [wm-marketing-consent]';
+                    continue 2;
+                default:
+                    $form_parts[] = '<label>' . esc_html($field['label']) . "\n    [text{$required} {$tag_name}]</label>";
+                    break;
+            }
+            $mail_parts[] = $field['label'] . ': [' . $tag_name . ']';
+        }
+
+        $form_parts[] = '[submit "Submit"]';
+        $form_content = implode("\n\n", $form_parts);
+        $mail_body = implode("\n", $mail_parts);
+
+        // Use WPCF7 API if available
+        if (class_exists('WPCF7_ContactForm')) {
+            $existing_id = (int) $existing_id;
+            $cf7_form = null;
+            if ($existing_id > 0 && get_post_type($existing_id) === 'wpcf7_contact_form' && get_post_status($existing_id) !== 'trash') {
+                $cf7_form = WPCF7_ContactForm::get_instance($existing_id);
+            }
+            $created = !$cf7_form;
+            if (!$cf7_form) {
+                $cf7_form = WPCF7_ContactForm::get_template([
+                    'title' => $title,
+                ]);
+            }
+            $cf7_form->set_title($title);
+            $cf7_form->set_properties([
+                'form' => $form_content,
+                'mail' => [
+                    'active' => true,
+                    'subject' => 'New ' . $title . ' submission',
+                    'sender' => '[_site_title] <[_site_admin_email]>',
+                    'recipient' => '[_site_admin_email]',
+                    'body' => $mail_body,
+                    'additional_headers' => 'Reply-To: [email]',
+                    'attachments' => '',
+                    'use_html' => false,
+                ],
+            ]);
+            // The labels are escaped above; an existing form's other stored
+            // text stays as it is (WebMaven_Content_Gate).
+            WebMaven_Content_Gate::save(function () use ($cf7_form) {
+                return $cf7_form->save();
+            });
+
+            $form_id = $cf7_form->id();
+            return [
+                'success' => true,
+                'id' => $form_id,
+                'created' => $created,
+                'shortcode' => '[contact-form-7 id="' . $form_id . '" title="' . esc_attr($title) . '"]',
+                'provider' => 'cf7'
+            ];
+        }
+
+        return [
+            'success' => false,
+            'error' => 'Contact Form 7 is active but WPCF7_ContactForm class not found',
+            'provider' => 'cf7'
+        ];
+    }
+
+    public function webhook_woocommerce_list_products($params) {
+        if (!function_exists('wc_get_products')) {
+            return [
+                'success' => false,
+                'error' => 'WooCommerce is not active'
+            ];
+        }
+
+        // The status is one of WordPress's own, one or a list (wc_get_products
+        // takes both); the order keeps its case (ID, DESC), so it is cleaned
+        // as text.
+        $status = $params['status'] ?? 'publish';
+        $args = [
+            'limit' => (int) ($params['limit'] ?? 10),
+            'page' => (int) ($params['page'] ?? 1),
+            'status' => WebMaven_WordPress_Commands::remote_post_status($status, WebMaven_WordPress_Commands::READ_STATUSES),
+            'orderby' => sanitize_text_field(is_scalar($params['orderby'] ?? null) ? (string) $params['orderby'] : 'date'),
+            'order' => sanitize_text_field(is_scalar($params['order'] ?? null) ? (string) $params['order'] : 'DESC'),
+        ];
+
+        if (!empty($params['category']) && is_scalar($params['category'])) {
+            $args['category'] = [sanitize_title((string) $params['category'])];
+        }
+
+        if (!empty($params['search']) && is_scalar($params['search'])) {
+            $args['s'] = sanitize_text_field((string) $params['search']);
+        }
+
+        $products = wc_get_products($args);
+        $result = [];
+
+        foreach ($products as $product) {
+            // Expose the featured image so callers can render a compact product
+            // THUMBNAIL (a plain <img> linked to the permalink) — WooCommerce has
+            // no thumbnail-only shortcode, and [product]/[products] render the
+            // full card (image+title+price+add-to-cart), which breaks when forced
+            // into a small/decorative box.
+            $image_id = $product->get_image_id();
+            $image_url = $image_id ? wp_get_attachment_image_url($image_id, 'woocommerce_thumbnail') : null;
+            $result[] = [
+                'id' => $product->get_id(),
+                'name' => $product->get_name(),
+                'slug' => $product->get_slug(),
+                'permalink' => $product->get_permalink(),
+                'price' => $product->get_price(),
+                'regular_price' => $product->get_regular_price(),
+                'sale_price' => $product->get_sale_price(),
+                'status' => $product->get_status(),
+                'image_id' => $image_id ? (int) $image_id : null,
+                'image' => $image_url ?: null,
+                'shortcode' => '[products ids="' . $product->get_id() . '"]'
+            ];
+        }
+
+        return [
+            'success' => true,
+            'products' => $result,
+            'count' => count($result)
+        ];
+    }
+
+    /**
+     * Gift-card capability status (PW WooCommerce Gift Cards).
+     * The read the API's setup_gift_cards tool verifies against: WooCommerce
+     * state, backing-plugin state, and the live gift-card product if any.
+     */
+    public function webhook_gift_cards_status() {
+        // find_plugin_file/is_plugin_active are wp-admin functions that are
+        // not loaded in a plain webhook request.
+        if (!function_exists('is_plugin_active')) {
+            require_once ABSPATH . 'wp-admin/includes/plugin.php';
+        }
+        $plugin_file = $this->find_plugin_file('pw-woocommerce-gift-cards');
+        $plugin_active = $plugin_file ? is_plugin_active($plugin_file) : false;
+
+        // Type-taxonomy lookup, NOT wc_get_products: while the PW plugin is
+        // inactive its product type is unregistered, so a WC product query
+        // for it cannot be trusted; the term assignment still exists.
+        $product_ids = get_posts([
+            'post_type' => 'product',
+            'post_status' => 'any',
+            'numberposts' => 1,
+            'fields' => 'ids',
+            'tax_query' => [[ // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_tax_query -- whether a gift card product exists, through the product_type term; one id
+                'taxonomy' => 'product_type',
+                'field' => 'slug',
+                'terms' => 'pw-gift-card',
+            ]],
+        ]);
+        $product_id = !empty($product_ids) ? (int) $product_ids[0] : null;
+
+        return [
+            'success' => true,
+            'woocommerce_active' => class_exists('WooCommerce'),
+            'plugin_installed' => $plugin_file !== null,
+            'plugin_active' => $plugin_active,
+            'product_id' => $product_id,
+            'product_status' => $product_id ? get_post_status($product_id) : null,
+            'product_url' => $product_id ? get_permalink($product_id) : null,
+            'amounts' => ($product_id && $plugin_active) ? $this->gift_card_product_amounts($product_id) : [],
+            'currency' => function_exists('get_woocommerce_currency') ? get_woocommerce_currency() : null,
+        ];
+    }
+
+    /**
+     * Create (or top up) the store's gift-card product with the given
+     * denominations. Requires PW WooCommerce Gift Cards ACTIVE, and in a
+     * request AFTER the one that activated it: the PW product class loads at
+     * plugins_loaded, so it does not exist inside the activating request.
+     * Idempotent: reuses the existing gift-card product, and PW's
+     * add_amount() skips denominations that already exist.
+     */
+    public function webhook_gift_cards_create_product($params) {
+        if (!function_exists('wc_get_product')) {
+            return [
+                'success' => false,
+                'error' => 'WooCommerce is not active'
+            ];
+        }
+        WebMaven_Remote_Caps::check('publish_products', 'add or change the store\'s products');
+        if (!class_exists('WC_Product_PW_Gift_Card') || !isset($GLOBALS['pw_gift_cards'])) {
+            return [
+                'success' => false,
+                'error' => 'PW WooCommerce Gift Cards is not active. Install and activate pw-woocommerce-gift-cards first, then retry in a new request.'
+            ];
+        }
+
+        $amounts = [];
+        foreach ((array) ($params['amounts'] ?? [25, 50, 100]) as $amount) {
+            if (is_numeric($amount) && (float) $amount > 0) {
+                $amounts[] = (float) $amount;
+            }
+        }
+        if (empty($amounts)) {
+            return [
+                'success' => false,
+                'error' => 'amounts must contain at least one number greater than zero'
+            ];
+        }
+
+        try {
+            $existing = get_posts([
+                'post_type' => 'product',
+                'post_status' => 'any',
+                'numberposts' => 1,
+                'fields' => 'ids',
+                'tax_query' => [[ // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_tax_query -- whether a gift card product exists, through the product_type term; one id
+                    'taxonomy' => 'product_type',
+                    'field' => 'slug',
+                    'terms' => 'pw-gift-card',
+                ]],
+            ]);
+
+            if (!empty($existing)) {
+                $product = new \WC_Product_PW_Gift_Card((int) $existing[0]);
+                $created = false;
+                if ($product->get_status() !== 'publish') {
+                    $product->set_status('publish');
+                    WebMaven_Content_Gate::save(function () use ($product) {
+                        return $product->save();
+                    });
+                }
+            } else {
+                $product = new \WC_Product_PW_Gift_Card();
+                $product->set_name(!empty($params['name']) ? sanitize_text_field($params['name']) : 'Gift Card');
+                if (!empty($params['description'])) {
+                    $product->set_description(wp_kses_post($params['description']));
+                }
+                $product->set_status('publish');
+                WebMaven_Content_Gate::save(function () use ($product) {
+                    return $product->save();
+                });
+                $created = true;
+            }
+
+            // add_amount() returns the variation id on success, or a string
+            // when it refuses (duplicate denomination, invalid amount).
+            $added = [];
+            foreach ($amounts as $amount) {
+                if (is_numeric($product->add_amount($amount))) {
+                    $added[] = $amount;
+                }
+            }
+
+            return [
+                'success' => true,
+                'id' => $product->get_id(),
+                'created' => $created,
+                'name' => $product->get_name(),
+                'status' => get_post_status($product->get_id()),
+                'permalink' => get_permalink($product->get_id()),
+                'amounts' => $this->gift_card_product_amounts($product->get_id()),
+                'amounts_added' => $added,
+                'currency' => function_exists('get_woocommerce_currency') ? get_woocommerce_currency() : null,
+            ];
+        } catch (Exception $e) {
+            return [
+                'success' => false,
+                'error' => 'Failed to set up the gift card product: ' . $e->getMessage()
+            ];
+        }
+    }
+
+    /**
+     * The denominations currently purchasable on a gift-card product: the
+     * regular prices of its variations, in the store currency.
+     */
+    private function gift_card_product_amounts($product_id) {
+        $product = wc_get_product($product_id);
+        if (!$product) {
+            return [];
+        }
+        $amounts = [];
+        foreach ($product->get_children() as $child_id) {
+            $variation = wc_get_product($child_id);
+            if ($variation) {
+                // 'edit' context so currency plugins cannot convert the stored price.
+                $price = $variation->get_regular_price('edit');
+                if ($price !== '' && $price !== null) {
+                    $amounts[] = (float) $price;
+                }
+            }
+        }
+        sort($amounts);
+        return $amounts;
+    }
+
+    /**
+     * Upload image from URL (helper for WooCommerce product images)
+     */
+    /**
+     * SSRF guard: true only when every A/AAAA record for
+     * the URL host is a public address. Fails closed on unresolvable hosts.
+     */
+    public function wm_url_host_is_public(string $url): bool {
+        $host = wp_parse_url($url, PHP_URL_HOST);
+        if (!is_string($host) || $host === '') return false;
+        $host = trim($host, '[]'); // IPv6 literal brackets
+        $ips = [];
+        if (filter_var($host, FILTER_VALIDATE_IP)) {
+            $ips[] = $host;
+        } else {
+            // A host may disable gethostbynamel: no answer, so fail closed below.
+            $v4 = function_exists('gethostbynamel') ? @gethostbynamel($host) : false;
+            if (is_array($v4)) { $ips = array_merge($ips, $v4); }
+            if (function_exists('dns_get_record')) {
+                $aaaa = @dns_get_record($host, DNS_AAAA);
+                if (is_array($aaaa)) {
+                    foreach ($aaaa as $rec) { if (!empty($rec['ipv6'])) { $ips[] = $rec['ipv6']; } }
+                }
+            }
+        }
+        if (empty($ips)) return false; // unresolvable -> fail closed
+        foreach ($ips as $ip) {
+            // NO_PRIV_RANGE: 10/8, 172.16/12, 192.168/16, fc00::/7.
+            // NO_RES_RANGE: 127/8, 169.254/16 (metadata), 0/8, ::1, fe80::/10, 240/4.
+            if (filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE) === false) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    public function upload_image_from_url($url, $title = '') {
+        require_once ABSPATH . 'wp-admin/includes/file.php';
+        require_once ABSPATH . 'wp-admin/includes/media.php';
+        require_once ABSPATH . 'wp-admin/includes/image.php';
+
+        // Validate URL
+        // Each refusal is returned to the caller, which says why.
+        if (!filter_var($url, FILTER_VALIDATE_URL)) {
+            return new \WP_Error('invalid_url', 'Invalid image URL');
+        }
+
+        // Protocol whitelist
+        $scheme = wp_parse_url($url, PHP_URL_SCHEME);
+        if (!in_array($scheme, ['http', 'https'], true)) {
+            return new \WP_Error('invalid_scheme', 'Only HTTP/HTTPS URLs are allowed');
+        }
+
+        // Block URLs resolving to private, loopback,
+        // link-local or reserved addresses (incl. the cloud metadata IP), and make
+        // redirects re-validate the same way (reject_unsafe_urls).
+        if (!$this->wm_url_host_is_public($url)) {
+            return new \WP_Error('blocked_host', 'Image URL resolves to a private or reserved address');
+        }
+        $wm_safe_http = static function ($args) {
+            $args['reject_unsafe_urls'] = true;
+            if (!isset($args['redirection']) || $args['redirection'] > 3) { $args['redirection'] = 3; }
+            return $args;
+        };
+        add_filter('http_request_args', $wm_safe_http);
+        // Download file to temp location with 30s timeout
+        $tmp = download_url($url, 30);
+        remove_filter('http_request_args', $wm_safe_http);
+        if (is_wp_error($tmp)) {
+            return $tmp;
+        }
+
+        // Check filesize (10MB max)
+        $filesize = filesize($tmp);
+        if ($filesize > 10 * 1024 * 1024) {
+            wp_delete_file($tmp);
+            return new \WP_Error('file_too_large', 'Image exceeds 10MB limit');
+        }
+
+        // Get file info
+        $file_array = [
+            'name' => basename(wp_parse_url($url, PHP_URL_PATH)) ?: 'product-image.jpg',
+            'tmp_name' => $tmp
+        ];
+
+        // Upload to media library
+        $attachment_id = media_handle_sideload($file_array, 0, $title);
+
+        // Clean up temp file
+        wp_delete_file($tmp);
+
+        return $attachment_id;
+    }
+
+    // ── Homepage / posts page setup ─────────────────────────────────────
+
+    /**
+     * Set a static homepage. Accepts either { page_id } or { slug }.
+     * Sugar over update_option('show_on_front','page') + update_option('page_on_front').
+     */
+    public function webhook_set_homepage($params) {
+        $page_id = isset($params['page_id']) ? (int) $params['page_id'] : 0;
+        $slug = isset($params['slug']) ? sanitize_title((string) $params['slug']) : '';
+        $title = isset($params['title']) ? sanitize_text_field((string) $params['title']) : '';
+
+        if (!$page_id && $slug) {
+            $page = self::page_by_path($slug);
+            if ($page) $page_id = (int) $page->ID;
+        }
+        if (!$page_id && $title) {
+            // get_page_by_title() is deprecated in WP 6.2+: WP_Query's title
+            // argument finds the oldest page with exactly this title.
+            $found = get_posts([
+                'post_type' => 'page',
+                'title' => $title,
+                'post_status' => ['publish', 'draft', 'private'],
+                'numberposts' => 1,
+                'orderby' => 'ID',
+                'order' => 'ASC',
+                'fields' => 'ids',
+                // Every language's pages: Polylang otherwise lists one.
+                'lang' => '',
+            ]);
+            if ($found) $page_id = (int) $found[0];
+        }
+        if (!$page_id) {
+            throw new \Exception('page_id, slug, or title required to set homepage');
+        }
+        $page = get_post($page_id);
+        if (!$page || $page->post_type !== 'page' || $page->post_status === 'trash') {
+            throw new \Exception("Page {$page_id} not found"); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- the error text of a JSON answer to the API, never printed in a page
+        }
+        $this->refuse_owners_page_if_protected($params, $page_id, 'make the homepage of');
+        // The front page and the posts page are the site's look; the page itself is changed too.
+        WebMaven_Remote_Caps::check('edit_theme_options', 'choose the site\'s home page');
+        WebMaven_Remote_Caps::check('edit_post', 'make page ' . (int) $page_id . ' the site\'s home page', (int) $page_id);
+        // The setting before this call: the owner's one-click switch keeps
+        // it, so the old front page can be put back (restore_front).
+        $previous = class_exists('WebMaven_Front_Page') ? WebMaven_Front_Page::setting() : null;
+        update_option('show_on_front', 'page');
+        update_option('page_on_front', $page_id);
+        // A posts page of WPMaven's keeps the latest posts reachable once
+        // the front page is a page; any other id is ignored. The front page
+        // and the posts page can never be the same page.
+        $posts_page_id = isset($params['posts_page_id']) ? (int) $params['posts_page_id'] : 0;
+        if ($posts_page_id > 0 && $posts_page_id !== $page_id && class_exists('WebMaven_Front_Page')
+            && WebMaven_Front_Page::live_page_id($posts_page_id) === $posts_page_id && WebMaven_Front_Page::is_wpmaven_page($posts_page_id)) {
+            update_option('page_for_posts', $posts_page_id);
+        } elseif ((int) get_option('page_for_posts', 0) === $page_id) {
+            update_option('page_for_posts', 0);
+        }
+        return [
+            'show_on_front' => 'page',
+            'page_on_front' => $page_id,
+            'page_title' => get_the_title($page_id),
+            'permalink' => get_permalink($page_id),
+            'page_for_posts' => (int) get_option('page_for_posts', 0),
+            'previous' => $previous,
+        ];
+    }
+
+    /**
+     * Set the blog posts page. Accepts { page_id } or { slug }.
+     */
+    public function webhook_set_page_for_posts($params) {
+        $page_id = isset($params['page_id']) ? (int) $params['page_id'] : 0;
+        $slug = isset($params['slug']) ? sanitize_title((string) $params['slug']) : '';
+        if (!$page_id && $slug) {
+            $page = self::page_by_path($slug);
+            if ($page) $page_id = (int) $page->ID;
+        }
+        if (!$page_id) {
+            throw new \Exception('page_id or slug required');
+        }
+        // Validate the target is a real page (parity with set_homepage) — a
+        // wrong/hallucinated id would otherwise store a bogus page_for_posts and
+        // produce a broken archive with no error surfaced.
+        $target = get_post($page_id);
+        if (!$target || $target->post_type !== 'page') {
+            throw new \Exception('page_for_posts target must be an existing page');
+        }
+        // A connected site's first build never makes the OWNER's page the
+        // posts index (its content would stop rendering): only a page
+        // WPMaven made (the AI marker) may be wired while protect_existing
+        // is on (2026-09-22; finalize_site applies the same rule).
+        $this->refuse_owners_page_if_protected($params, $page_id, 'make the posts page of');
+        // The front page and the posts page are the site's look; the page itself is changed too.
+        WebMaven_Remote_Caps::check('edit_theme_options', 'choose the site\'s posts page');
+        WebMaven_Remote_Caps::check('edit_post', 'make page ' . (int) $page_id . ' the site\'s posts page', (int) $page_id);
+        // WordPress treats page_for_posts == page_on_front as invalid (the front
+        // page wins, the archive is lost) — reject the collision.
+        if ((int) get_option('page_on_front') === $page_id) {
+            throw new \Exception('page_for_posts cannot be the same as the front page');
+        }
+        update_option('page_for_posts', $page_id);
+        // Posts render on this page only when the front is a STATIC page. The
+        // onboarding spine sets a static homepage first; flip show_on_front
+        // defensively — but ONLY when a front page actually exists, since
+        // show_on_front='page' with page_on_front=0 renders a BLANK homepage.
+        if (get_option('show_on_front') !== 'page' && (int) get_option('page_on_front') > 0) {
+            update_option('show_on_front', 'page');
+        }
+        return ['page_for_posts' => (int) $page_id, 'show_on_front' => get_option('show_on_front')];
+    }
+
+    /** Whether WPMaven made this post or page (the AI marker). */
+    private function is_ours(int $post_id): bool {
+        return $post_id > 0 && class_exists('WebMaven_AI_Marking') && WebMaven_AI_Marking::is_ai_generated($post_id);
+    }
+
+    /**
+     * A connected site's first build (protect_existing, 2026-09-22): a page
+     * without WPMaven's AI marker is the owner's and is never repurposed as
+     * the homepage or the posts page by that build. Same rule and wording as
+     * WebMaven_WordPress_Commands::refuse_owners_post_if_protected.
+     */
+    private function refuse_owners_page_if_protected($params, int $page_id, string $verb): void {
+        if (empty($params['protect_existing']) || $this->is_ours($page_id)) {
+            return;
+        }
+        throw new \Exception("This page or post (#{$page_id}) is the owner's, not one WPMaven made: the first build leaves it alone and does not {$verb} it. Ask for the change after the build, so the owner can approve it."); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- the error text of a JSON answer to the API, never printed in a page
+    }
+
+    // ── Post revisions ──────────────────────────────────────────────────
+
+    /**
+     * List recent revisions for a post/page. Lets the agent answer "what
+     * did the homepage look like 2 hours ago?" without manual exploration.
+     *
+     * Params: { post_id: number, limit?: number = 10 }
+     */
+    public function webhook_get_post_revisions($params) {
+        $post_id = isset($params['post_id']) ? (int) $params['post_id'] : 0;
+        if (!$post_id) {
+            throw new \Exception('post_id is required');
+        }
+        // The revisions of a post, a page or a product the account may edit,
+        // as WordPress's own revisions screen asks.
+        WebMaven_WordPress_Commands::allowed_post($post_id, 'edit_post', 'read');
+        $limit = isset($params['limit']) ? max(1, min((int) $params['limit'], 50)) : 10;
+
+        $revisions = wp_get_post_revisions($post_id, [
+            'numberposts' => $limit,
+            'orderby' => 'date',
+            'order' => 'DESC',
+        ]);
+
+        $out = [];
+        foreach ($revisions as $rev) {
+            $out[] = [
+                'id' => $rev->ID,
+                'parent' => $rev->post_parent,
+                'date' => $rev->post_date_gmt,
+                'author' => get_the_author_meta('display_name', $rev->post_author),
+                'title' => $rev->post_title,
+                'excerpt' => mb_substr(wp_strip_all_tags($rev->post_content), 0, 200),
+            ];
+        }
+        return ['post_id' => $post_id, 'revisions' => $out];
+    }
+
+}
